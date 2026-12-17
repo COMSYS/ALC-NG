@@ -10,11 +10,17 @@ use flate2::read::GzDecoder;
 use image::DynamicImage;
 use itertools::Itertools;
 use log::warn;
-use pdfium_render::prelude::{PdfPageRenderRotation, PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{
+    PdfMatrix, PdfPage, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon,
+    PdfPageRenderRotation, PdfQuadPoints, PdfRenderConfig, Pdfium,
+};
 use sha3::{Digest, Sha3_256};
 use temp_dir::TempDir;
 
-use crate::compare::comparer::{Comparer, PageDiffs};
+use crate::compare::{
+    comparer::{Comparer, PageDiffs},
+    page_diff::{PageDiff, PixelRect, RenderedPage},
+};
 
 static DY_LIB_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpdfium.gz"));
 static EXPECTED_CHECKSUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpdfium.sha3"));
@@ -68,10 +74,36 @@ static RENDER_CONFIG: LazyLock<PdfRenderConfig> = LazyLock::new(|| {
         .rotate_if_landscape(PdfPageRenderRotation::Degrees90, true)
 });
 
+/// Extra pixels painted around every masked image to cover anti-aliased edges.
+const IMAGE_MASK_PADDING: i32 = 2;
+
+/// Maximum per-channel difference tolerated when images are masked.
+///
+/// Changing an image file (e.g. resizing it) can change the size TeX computes for it by
+/// a few scaled points, even if its width is given explicitly. Everything after the image
+/// is then shifted by a fraction of a pixel, which only changes the anti-aliasing of edges
+/// slightly. Actual layout changes move edges by whole pixels and exceed this tolerance.
+const MASKED_CHANNEL_TOLERANCE: u8 = 32;
+
 pub struct PixelPerfect {}
 
 impl PixelPerfect {
+    /// Renders every page of the PDF.
     pub fn pdfimages<S>(src: S) -> Result<Vec<DynamicImage>>
+    where
+        S: AsRef<Path>,
+    {
+        Ok(Self::render_pages(src, false)?
+            .into_iter()
+            .map(|p| p.image)
+            .collect())
+    }
+
+    /// Renders every page of the PDF. With `mask_images`, the regions of all raster images
+    /// on a page (including images nested in form XObjects, e.g. included PDF figures) are
+    /// recorded as excluded, so only the position and size of images are compared, not
+    /// their content (see [`RenderedPage::masked`]).
+    pub fn render_pages<S>(src: S, mask_images: bool) -> Result<Vec<RenderedPage>>
     where
         S: AsRef<Path>,
     {
@@ -80,50 +112,189 @@ impl PixelPerfect {
 
         let document = pdfium.load_pdf_from_file(src.as_ref().to_str().unwrap(), None)?;
 
-        let images = document
+        let pages = document
             .pages()
             .iter()
             .enumerate()
-            .filter_map(|(index, p)| match p.render_with_config(&RENDER_CONFIG) {
-                Ok(b) => Some(b.as_image()),
-                Err(e) => {
-                    warn!(
-                        "Failed to render page {} of {:?}: {}",
-                        index + 1,
-                        src.as_ref(),
-                        e
-                    );
-                    None
-                }
+            .filter_map(|(index, page)| {
+                let image = match page
+                    .render_with_config(&RENDER_CONFIG)
+                    .and_then(|b| b.as_image())
+                {
+                    Ok(image) => image,
+                    Err(e) => {
+                        warn!(
+                            "Failed to render page {} of {:?}: {}",
+                            index + 1,
+                            src.as_ref(),
+                            e
+                        );
+                        return None;
+                    }
+                };
+
+                let excluded = if mask_images {
+                    image_regions(&page, image.width(), image.height()).unwrap_or_else(|e| {
+                        warn!(
+                            "Failed to locate images on page {} of {:?}: {}",
+                            index + 1,
+                            src.as_ref(),
+                            e
+                        );
+                        Vec::new()
+                    })
+                } else {
+                    Vec::new()
+                };
+
+                Some(RenderedPage { image, excluded })
             })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect();
 
         drop(document);
 
-        Ok(images)
+        Ok(pages)
+    }
+
+    /// Compares the rendered pages of both PDFs. With `mask_images`, the content of
+    /// raster images is ignored (see [`PixelPerfect::render_pages`]).
+    pub fn diff_with<S: AsRef<Path>, T: AsRef<Path>>(
+        left: S,
+        right: T,
+        mask_images: bool,
+    ) -> Result<PageDiffs> {
+        let left_pages =
+            Self::render_pages(left, mask_images).context("Failed to handle left images")?;
+        let right_pages =
+            Self::render_pages(right, mask_images).context("Failed to handle right images")?;
+
+        let tolerance = if mask_images {
+            MASKED_CHANNEL_TOLERANCE
+        } else {
+            0
+        };
+
+        Ok(left_pages
+            .into_iter()
+            .zip_longest(right_pages)
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let (left, right) = match v {
+                    itertools::EitherOrBoth::Both(l, r) => {
+                        if pages_equal(&l, &r, tolerance) {
+                            return None;
+                        }
+                        (Some(l), Some(r))
+                    }
+                    itertools::EitherOrBoth::Left(l) => (Some(l), None),
+                    itertools::EitherOrBoth::Right(r) => (None, Some(r)),
+                };
+                Some((
+                    i,
+                    PageDiff {
+                        left,
+                        right,
+                        tolerance,
+                    },
+                ))
+            })
+            .collect())
+    }
+}
+
+/// Returns `true` if both masked renderings have the same size and no channel of any
+/// pixel differs by more than `tolerance`.
+fn pages_equal(left: &RenderedPage, right: &RenderedPage, tolerance: u8) -> bool {
+    if tolerance == 0 && left.excluded.is_empty() && right.excluded.is_empty() {
+        return left.image == right.image;
+    }
+
+    let (left, right) = (left.masked(), right.masked());
+
+    left.dimensions() == right.dimensions()
+        && left
+            .as_raw()
+            .iter()
+            .zip(right.as_raw())
+            .all(|(l, r)| l.abs_diff(*r) <= tolerance)
+}
+
+/// Returns the regions (in pixels of a `width` x `height` rendering) covered by the image
+/// objects of `page`, padded to cover anti-aliased edges.
+fn image_regions(page: &PdfPage, width: u32, height: u32) -> Result<Vec<PixelRect>> {
+    let mut quads = Vec::new();
+    let objects = page.objects();
+    for index in 0..objects.len() {
+        collect_image_quads(objects.get(index)?, &[], &mut quads);
+    }
+
+    let clamp = |v: i32, max: u32| v.clamp(0, max as i32) as u32;
+
+    quads
+        .into_iter()
+        .map(|quad| {
+            let corners = [
+                (quad.x1(), quad.y1()),
+                (quad.x2(), quad.y2()),
+                (quad.x3(), quad.y3()),
+                (quad.x4(), quad.y4()),
+            ]
+            .into_iter()
+            .map(|(x, y)| page.points_to_pixels(x, y, &RENDER_CONFIG))
+            .collect::<Result<Vec<_>, _>>()?;
+
+            let min_x = corners.iter().map(|c| c.0).min().unwrap() - IMAGE_MASK_PADDING;
+            let max_x = corners.iter().map(|c| c.0).max().unwrap() + IMAGE_MASK_PADDING;
+            let min_y = corners.iter().map(|c| c.1).min().unwrap() - IMAGE_MASK_PADDING;
+            let max_y = corners.iter().map(|c| c.1).max().unwrap() + IMAGE_MASK_PADDING;
+
+            Ok(PixelRect {
+                left: clamp(min_x, width),
+                top: clamp(min_y, height),
+                right: clamp(max_x + 1, width),
+                bottom: clamp(max_y + 1, height),
+            })
+        })
+        .collect()
+}
+
+/// Collects the page-space bounds of every image object in `object`, descending into
+/// form XObjects. `form_matrices` are the matrices of the enclosing form XObjects,
+/// innermost last, since the bounds of nested objects are given in form space.
+fn collect_image_quads(
+    object: PdfPageObject,
+    form_matrices: &[PdfMatrix],
+    out: &mut Vec<PdfQuadPoints>,
+) {
+    match &object {
+        PdfPageObject::Image(_) => {
+            if let Ok(quad) = object.bounds() {
+                out.push(
+                    form_matrices
+                        .iter()
+                        .rev()
+                        .fold(quad, |quad, matrix| quad.transform(*matrix)),
+                );
+            }
+        }
+        PdfPageObject::XObjectForm(form) => {
+            let Ok(matrix) = form.matrix() else {
+                return;
+            };
+            let matrices = [form_matrices, &[matrix]].concat();
+            for index in 0..form.len() {
+                if let Ok(child) = form.get(index) {
+                    collect_image_quads(child, &matrices, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 impl Comparer for PixelPerfect {
     fn diff<S: AsRef<Path>, T: AsRef<Path>>(left: S, right: T) -> anyhow::Result<PageDiffs> {
-        let left_images = Self::pdfimages(left).context("Failed to handle left images")?;
-        let right_images = Self::pdfimages(right).context("Failed to handle right images")?;
-
-        Ok(left_images
-            .into_iter()
-            .zip_longest(right_images)
-            .enumerate()
-            .filter_map(|(i, v)| match v {
-                itertools::EitherOrBoth::Both(l, r) => {
-                    if l != r {
-                        return Some((i, (Some(l), Some(r))));
-                    }
-                    None
-                }
-                itertools::EitherOrBoth::Left(l) => Some((i, (Some(l), None))),
-                itertools::EitherOrBoth::Right(r) => Some((i, (None, Some(r)))),
-            })
-            .collect())
+        Self::diff_with(left, right, false)
     }
 
     fn are_equal<S: AsRef<Path>, T: AsRef<Path>>(left: S, right: T) -> bool {
