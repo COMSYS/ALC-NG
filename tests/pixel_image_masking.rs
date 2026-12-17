@@ -151,4 +151,21 @@ Text after.
 
         assert_eq!(masked, 1);
     }
+
+    /// The all-pages comparison keeps pages that do not differ, marked as identical,
+    /// so an image of them can be written even when there is no problem.
+    #[test]
+    fn all_pages_comparison_keeps_identical_pages() {
+        let (left, right) = (
+            write_project(&[("main.tex", FIXED_WIDTH), ("img.png", &gradient_png(1))]),
+            write_project(&[("main.tex", FIXED_WIDTH), ("img.png", &gradient_png(2))]),
+        );
+        let (left, right) = (compile(left.path()), compile(right.path()));
+
+        let _guard = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = PixelPerfect::diff_all_pages(&left, &right, true).unwrap();
+
+        assert_eq!(pages.len(), 1);
+        assert!(pages.values().all(|diff| diff.identical));
+    }
 }
