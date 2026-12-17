@@ -25,7 +25,7 @@ use crate::{
             parsed_file::ParsedFile,
         },
     },
-    compare::{Comparer, PageDiffs, PixelPerfect},
+    compare::{PageDiffs, PixelPerfect},
     exif_tool,
     helper::{SourceFile, find_mains, find_referenced_bsts},
     progress::CompilationSpinner,
@@ -1159,7 +1159,11 @@ impl Submission {
                     return Ok((f.relative().display().to_string(), None));
                 }
 
-                let r = PixelPerfect::diff(&original, &new_version)?;
+                // Stripping metadata or resizing changes the pixels of images, so only
+                // their position and size can be compared.
+                let mask_images =
+                    self.cleaner_config.strip_exif || self.cleaner_config.resize_images;
+                let r = PixelPerfect::diff_with(&original, &new_version, mask_images)?;
 
                 Ok((f.relative().display().to_string(), Some(r)))
             })
