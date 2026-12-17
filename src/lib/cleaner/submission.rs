@@ -27,7 +27,7 @@ use crate::{
     },
     compare::{PageDiffs, PixelPerfect},
     exif_tool,
-    helper::{SourceFile, find_mains, find_referenced_bsts},
+    helper::{SourceFile, find_mains, find_referenced_bsts, project_walker, skipped_paths},
     progress::CompilationSpinner,
 };
 
@@ -92,6 +92,10 @@ pub struct Submission {
     file_renames: FileRenames,
     /// Values of custom conditionals across files, traced while compiling.
     if_trace: IfTrace,
+    /// Entries of the input project that the scan skipped because git would
+    /// ignore them or because they are hidden (see
+    /// [`crate::helper::project_walker`]). Empty with `no_ignore`.
+    skipped_paths: Vec<PathBuf>,
 }
 
 impl Submission {
@@ -207,6 +211,7 @@ impl Submission {
             deletion_stats: DeletionStats::default(),
             file_renames: FileRenames::default(),
             if_trace: IfTrace::default(),
+            skipped_paths: Vec::new(),
         })
     }
 
@@ -230,30 +235,62 @@ impl Submission {
 
     /// Creates a temporary cache of the project by copying all input files into
     /// a temporary directory while building an internal list of parsed files.
+    ///
+    /// The scan is ripgrep-style: entries that git would ignore and hidden
+    /// files (including `.git`) are skipped and never enter the cache, unless
+    /// `no_ignore` is set. The skipped entries are stored in
+    /// [`Self::skipped_paths`] for the 00README safety net in [`Self::run`].
     fn create_caches(&mut self) {
         use std::fs::{copy, create_dir_all};
-        use walkdir::WalkDir;
 
         trace!(
             "Starting cache creation from input path: {:?}",
             self.input_path
         );
 
-        // Create a WalkDir to iterate over all files and directories in the input path
-        let walker = WalkDir::new(&self.input_path);
+        // Walk the project, skipping what git would ignore and hidden files
+        // (ripgrep-style), or every entry with `no_ignore`.
+        let walker = project_walker(&self.input_path, self.cleaner_config.no_ignore);
 
-        // Build the list of initial files by walking the directory tree,
-        // copying files into the cache, and creating ParsedFile instances.
-        let _: Vec<_> = walker
+        // Collect the scanned entries; their relative paths identify which
+        // entries the ignore rules skipped.
+        let entries: Vec<_> = walker
             // Filter out entries that failed to read, logging any errors.
-            .into_iter()
             .filter_map(|entry| match entry {
-                Ok(entry) => Some(entry),
+                Ok(entry) => {
+                    // Errors while reading ignore files are attached to the
+                    // entry that was yielded; surface them instead of dropping
+                    // them silently.
+                    if let Some(err) = entry.error() {
+                        warn!("Error while scanning {:?}: {}", entry.path(), err);
+                    }
+                    Some(entry)
+                }
                 Err(e) => {
                     error!("Error reading directory entry {:?}", e);
                     None
                 }
             })
+            .collect();
+
+        let visited: HashSet<PathBuf> = entries
+            .iter()
+            .filter_map(|entry| entry.path().strip_prefix(&self.input_path).ok())
+            .map(PathBuf::from)
+            .collect();
+        self.skipped_paths = skipped_paths(&self.input_path, &visited);
+
+        if !self.skipped_paths.is_empty() {
+            info!(
+                "Skipped {} ignored or hidden file(s) and director(ies); re-run with --no-ignore to include them",
+                self.skipped_paths.len()
+            );
+        }
+
+        // Build the list of initial files by walking the directory tree,
+        // copying files into the cache, and creating ParsedFile instances.
+        let _: Vec<_> = entries
+            .into_iter()
             // Process directories separately: ensure the corresponding cache
             // directories exist, but do not add them to the file list.
             .filter_map(|entry| {
@@ -314,6 +351,44 @@ impl Submission {
             })
             // Collect the resulting ParsedFile objects into a HashSet.
             .collect();
+    }
+
+    /// Bails if the 00README declares a file that the scan skipped.
+    ///
+    /// A declared file that git ignores or that is hidden never enters the
+    /// cache, so the compilation would silently miss it. Whether the ignore
+    /// rules are intended cannot be known, so the run stops with a hint
+    /// instead of producing an archive that is missing declared files.
+    fn check_declared_files_not_skipped(&self) -> Result<()> {
+        if let Some(zzrm) = &self.zzrm {
+            let skipped: HashSet<&PathBuf> = self.skipped_paths.iter().collect();
+
+            for declared in zzrm.sources.keys() {
+                let relative = Path::new(declared);
+
+                // A file that is not in the project at all is not the scan's
+                // doing; missing files are reported by the compilation.
+                if !self.input_path.join(relative).exists() {
+                    continue;
+                }
+
+                // The file was skipped, or it lies in a directory that was
+                // skipped (skipped directories are not descended into).
+                if relative
+                    .ancestors()
+                    .any(|ancestor| skipped.contains(&ancestor.to_path_buf()))
+                {
+                    bail!(
+                        "The 00README declares {:?}, but the scan skipped it because it \
+                         is ignored or hidden (git rules apply). Re-run with --no-ignore \
+                         to include ignored files in the scan",
+                        declared
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn set_inital_file_list(&mut self) {
@@ -1193,6 +1268,10 @@ impl Submission {
         // Build caches by copying the input files into a temporary directory.
         info!("Cleaning project");
         self.create_caches();
+
+        // A declared file that the scan skipped would silently break the
+        // compilation, so stop before anything is compiled.
+        self.check_declared_files_not_skipped()?;
 
         // Remove temporary files before trying to compile submission
         info!("Cleaning temporary files with latexmk");

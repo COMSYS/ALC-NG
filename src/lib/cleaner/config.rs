@@ -14,6 +14,9 @@ pub struct CleanerConfig {
     pub clean_classes: bool,
     /// Ignore the 00readme even though it is defined.
     pub no_zzrm: bool,
+    /// Scan every file and directory, ignoring gitignore rules and hidden
+    /// files. By default files that git would ignore (and `.git`) are skipped.
+    pub no_ignore: bool,
     /// Create a tar archive that is ready to be uploaded.
     /// If the value is '-' then the archive is piped to stdout.
     pub tar: Option<String>,
@@ -44,6 +47,7 @@ impl Default for CleanerConfig {
             im_size: 1024,
             clean_classes: false,
             no_zzrm: false,
+            no_ignore: false,
             tar: None,
             rename_files: false,
             force: false,
