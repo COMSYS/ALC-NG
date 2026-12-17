@@ -1,7 +1,7 @@
 use alc_ng::{
     cleaner::{config::CleanerConfig, file_renames::FileRenames, submission::Submission},
     exif_tool,
-    helper::{image_diff, parse_hex_color},
+    helper::parse_hex_color,
 };
 
 use clap::{ArgAction, Parser, ValueHint};
@@ -352,40 +352,31 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
             );
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
-            for (page, imgs) in res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)) {
+            for (page, diff) in res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)) {
                 let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
 
-                match imgs {
-                    (Some(l), Some(r)) => {
-                        image_diff(&l, &r, color)?
-                            .save_with_format(&path, image::ImageFormat::Jpeg)?;
-                        info!(
-                            "Saved image diff for page {} of file {}: {}",
-                            page,
-                            f,
-                            path.display()
-                        );
-                    }
-                    (Some(l), None) => {
-                        l.save_with_format(&path, image::ImageFormat::Jpeg)?;
-                        info!(
-                            "Saved image of original version for page {} of file {} (cleaned did not have this page): {}",
-                            page,
-                            f,
-                            path.display()
-                        );
-                    }
-                    (None, Some(r)) => {
-                        r.save_with_format(&path, image::ImageFormat::Jpeg)?;
-                        info!(
-                            "Saved image of cleaned version for page {} of file {} (original did not have this page): {}",
-                            page,
-                            f,
-                            path.display()
-                        );
-                    }
-                    _ => {}
-                }
+                diff.visualize(color)
+                    .save_with_format(&path, image::ImageFormat::Jpeg)?;
+
+                let content = match (&diff.left, &diff.right) {
+                    (Some(_), Some(_)) => "image diff",
+                    (Some(_), None) => "image of original version (cleaned did not have this page)",
+                    _ => "image of cleaned version (original did not have this page)",
+                };
+                let excluded = match diff.excluded_count() {
+                    0 => String::new(),
+                    n => format!(
+                        " ({n} image region(s) excluded from the comparison, outlined in blue)"
+                    ),
+                };
+                info!(
+                    "Saved {} for page {} of file {}{}: {}",
+                    content,
+                    page,
+                    f,
+                    excluded,
+                    path.display()
+                );
             }
         }
 
