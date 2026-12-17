@@ -1,7 +1,7 @@
 use alc_ng::{
     cleaner::{config::CleanerConfig, file_renames::FileRenames, submission::Submission},
     exif_tool,
-    helper::parse_hex_color,
+    helper::{parse_hex_color, project_walker},
 };
 
 use clap::{ArgAction, Parser, ValueHint};
@@ -65,6 +65,10 @@ pub struct Config {
     /// Ignore the 00readme even though it is defined.
     #[arg(long, default_value_t = false)]
     pub no_zzrm: bool,
+    /// Scan every file and directory, ignoring gitignore rules and hidden
+    /// files. By default files that git would ignore (and `.git`) are skipped.
+    #[arg(long, default_value_t = false)]
+    pub no_ignore: bool,
     /// Create a tar archive that is ready to be uploaded.
     /// If the value is '-' then the archive is piped to stdout.
     #[arg(long)]
@@ -93,6 +97,7 @@ impl Config {
             im_size: self.im_size,
             clean_classes: self.clean_classes,
             no_zzrm: self.no_zzrm,
+            no_ignore: self.no_ignore,
             tar: self.tar.clone(),
             rename_files: self.rename_files,
             exiftool_args: self.exiftool_args.clone(),
@@ -122,6 +127,7 @@ impl Config {
         trace!("  im_size: {}", self.im_size);
         trace!("  clean_classes: {}", self.clean_classes);
         trace!("  no_zzrm: {}", self.no_zzrm);
+        trace!("  no_ignore: {}", self.no_ignore);
         trace!("  tar: {:?}", self.tar);
         trace!("  rename_files: {}", self.rename_files);
         trace!("  skip_watermark: {}", self.skip_watermark);
@@ -159,11 +165,18 @@ pub fn ensure_requirements() {
 
 /// Counts the files in `root` whose names would be renamed by
 /// [`FileRenames`] (i.e. paths that contain spaces).
-fn count_renamable_files(root: &std::path::Path) -> usize {
-    let relative_paths: Vec<PathBuf> = WalkDir::new(root)
-        .into_iter()
+///
+/// The scan skips what git would ignore and hidden files (ripgrep-style),
+/// unless `no_ignore` is set: skipped files never enter the cleaned project,
+/// so they cannot be renamed either.
+fn count_renamable_files(root: &std::path::Path, no_ignore: bool) -> usize {
+    let relative_paths: Vec<PathBuf> = project_walker(root, no_ignore)
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_file())
+        })
         .filter_map(|entry| entry.path().strip_prefix(root).ok().map(PathBuf::from))
         .collect();
 
@@ -188,7 +201,7 @@ fn suggest_rename_files(config: &mut Config) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let renamable = count_renamable_files(&config.input_path);
+    let renamable = count_renamable_files(&config.input_path, config.no_ignore);
     if renamable == 0 {
         return Ok(());
     }
@@ -429,6 +442,24 @@ mod tests {
 
         // `a b.tex` and `sub dir/c.tex`: `x y.png` is not renamed as `x_y.png` exists, and
         // directories do not count on their own. Files count whether the build uses them or not.
-        assert_eq!(count_renamable_files(dir.path()), 2);
+        assert_eq!(count_renamable_files(dir.path(), false), 2);
+    }
+
+    /// Ignored and hidden files never enter the cleaned project, so they are
+    /// not counted; `no_ignore` scans them and counts them again.
+    #[test]
+    fn ignored_and_hidden_files_are_not_counted() {
+        let dir = TempDir::with_prefix("alc-ng-test-").unwrap();
+        for file in ["main.tex", "a b.tex", "ignored/x y.tex", ".hid/y z.tex"] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), b"ignored/\n").unwrap();
+
+        // Only `a b.tex`: `ignored/` is gitignored and `.hid` is hidden.
+        assert_eq!(count_renamable_files(dir.path(), false), 1);
+        // With `no_ignore`, `ignored/x y.tex` and `.hid/y z.tex` are scanned too.
+        assert_eq!(count_renamable_files(dir.path(), true), 3);
     }
 }
