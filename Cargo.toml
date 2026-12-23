@@ -37,6 +37,8 @@ indicatif = "0.18.4"
 itertools = "0.14.0"
 log = { version = "0.4.29", features = ["std"] }
 pdfium-render = { version = "0.9.1", features = ["image_025"] }
+# Same version as used by `image`; needed to keep the pHYs and color chunks of resized PNGs
+png = "0.18.1"
 rayon = "1.12.0"
 regex = "1.12.3"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -59,7 +61,7 @@ sha3 = "0.11"
 lto = true
 codegen-units = 1
 panic = "abort"
-opt-level = "z"
+opt-level = 3
 strip = true
 
 # Compile tree-sitter-generate with O3 to vastly speed up tree-sitter language compilation

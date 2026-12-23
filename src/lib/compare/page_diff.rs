@@ -99,13 +99,17 @@ fn region_flags(width: u32, height: u32, pages: &[&RenderedPage]) -> Vec<u8> {
     flags
 }
 
-/// A page that differs between the left and right PDF (or exists in only one of them).
+/// The pages of one page number in the left and right PDF (either of which may be
+/// missing) and the result of their comparison.
 #[derive(Debug, Clone)]
 pub struct PageDiff {
     pub left: Option<RenderedPage>,
     pub right: Option<RenderedPage>,
     /// Maximum per-channel difference that was tolerated in the comparison.
     pub tolerance: u8,
+    /// `true` if the pages exist on both sides and do not differ beyond `tolerance`,
+    /// i.e. the comparison found no problem with this page.
+    pub identical: bool,
 }
 
 impl PageDiff {
@@ -249,6 +253,7 @@ mod tests {
             left: Some(page([255, 255, 255], vec![RECT])),
             right: Some(page([255, 255, 255], vec![RECT])),
             tolerance: 0,
+            identical: false,
         };
         let image = diff.visualize([255, 0, 0]).to_rgb8();
 
@@ -273,6 +278,7 @@ mod tests {
             left: Some(page([255, 255, 255], vec![RECT])),
             right: Some(page([255, 255, 255], vec![moved])),
             tolerance: 0,
+            identical: false,
         };
         let image = diff.visualize([255, 0, 0]).to_rgb8();
 
@@ -288,6 +294,7 @@ mod tests {
             left: Some(page([100, 100, 100], vec![])),
             right: Some(page([110, 100, 100], vec![])),
             tolerance: 16,
+            identical: false,
         };
 
         assert_eq!(

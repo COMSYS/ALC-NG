@@ -53,13 +53,13 @@ pub struct Config {
     /// Preserve .bib files
     #[arg(long, default_value_t = false)]
     pub keep_bib: bool,
-    /// Resize images to preserve space
+    /// Downscale images to the resolution they are rendered at in the PDF (see
+    /// --target-dpi), as far as possible without changing the layout.
     #[arg(long, default_value_t = false)]
     pub resize_images: bool,
-    /// Size of the output images (in pixels, longest side).
-    /// Fine tune this to get as close to 10MB as possible.
-    #[arg(long, default_value_t = 512)]
-    pub im_size: u32,
+    /// Resolution (in pixels per inch, as rendered in the PDF) that resized images keep at least.
+    #[arg(long, default_value_t = 300)]
+    pub target_dpi: u32,
     /// Also clean .sty and .cls latex files.
     #[arg(long, default_value_t = false)]
     pub clean_classes: bool,
@@ -95,7 +95,7 @@ impl Config {
         CleanerConfig {
             keep_bib: self.keep_bib,
             resize_images: self.resize_images,
-            im_size: self.im_size,
+            target_dpi: self.target_dpi,
             clean_classes: self.clean_classes,
             no_zzrm: self.no_zzrm,
             no_ignore: self.no_ignore,
@@ -125,7 +125,7 @@ impl Config {
         trace!("  strip_exif: {}", self.strip_exif);
         trace!("  keep_bib: {}", self.keep_bib);
         trace!("  resize_images: {}", self.resize_images);
-        trace!("  im_size: {}", self.im_size);
+        trace!("  target_dpi: {}", self.target_dpi);
         trace!("  clean_classes: {}", self.clean_classes);
         trace!("  no_zzrm: {}", self.no_zzrm);
         trace!("  no_ignore: {}", self.no_ignore);
@@ -313,7 +313,9 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
         let mut same = true;
         let mut has_fail = false;
 
-        let comparison = submission.compare()?;
+        // Keep pages without differences so an image of them is written as well, which
+        // helps debugging the comparison.
+        let comparison = submission.compare_all_pages()?;
 
         for (f, res) in comparison.into_iter() {
             let res = match res {
@@ -328,21 +330,32 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
                 continue;
             }
 
-            same = false;
+            let differing_pages: Vec<usize> = res
+                .iter()
+                .filter(|(_, diff)| !diff.identical)
+                .map(|(page, _)| *page)
+                .sorted()
+                .collect();
 
-            info!(
-                "File {} has differing pages: {}",
-                f,
-                res.keys()
-                    .sorted()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            if !differing_pages.is_empty() {
+                same = false;
+
+                info!(
+                    "File {} has differing pages: {}",
+                    f,
+                    differing_pages
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
             let pages: Vec<_> = res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)).collect();
 
+            // Drawing and encoding the images does not involve pdfium, so it can run on
+            // all cores.
             pages.par_iter().try_for_each(|(page, diff)| {
                 let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
                 diff.visualize(color)
@@ -351,9 +364,14 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
 
             for (page, diff) in pages.into_iter() {
                 let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
-                let content = match (&diff.left, &diff.right) {
-                    (Some(_), Some(_)) => "image diff",
-                    (Some(_), None) => "image of original version (cleaned did not have this page)",
+                let content = match (&diff.left, &diff.right, diff.identical) {
+                    (Some(_), Some(_), true) => {
+                        "image of cleaned version (identical to the original)"
+                    }
+                    (Some(_), Some(_), false) => "image diff",
+                    (Some(_), None, _) => {
+                        "image of original version (cleaned did not have this page)"
+                    }
                     _ => "image of cleaned version (original did not have this page)",
                 };
                 let excluded = match diff.excluded_count() {

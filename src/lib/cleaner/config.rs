@@ -7,9 +7,9 @@ pub struct CleanerConfig {
     pub keep_bib: bool,
     /// Resize images to preserve space
     pub resize_images: bool,
-    /// Size of the output images (in pixels, longest side).
-    /// Fine tune this to get as close to 10MB as possible.
-    pub im_size: u32,
+    /// Resolution (in pixels per inch, as rendered in the PDF) that resized images keep at
+    /// least. Each image is reduced according to the size of its largest placement.
+    pub target_dpi: u32,
     /// Also clean .sty and .cls latex files.
     pub clean_classes: bool,
     /// Ignore the 00readme even though it is defined.
@@ -44,7 +44,7 @@ impl Default for CleanerConfig {
             strip_exif: false,
             keep_bib: false,
             resize_images: false,
-            im_size: 1024,
+            target_dpi: 300,
             clean_classes: false,
             no_zzrm: false,
             no_ignore: false,

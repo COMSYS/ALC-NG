@@ -22,6 +22,7 @@ use crate::{
             comment_commands::CommentCommands,
             deletion_stats::DeletionStats,
             if_trace::{IfTrace, PROBE_NAME, TRACE_EXTENSION, inject_probe},
+            image_resize::{ResizePlan, ResizeSettings},
             parsed_file::ParsedFile,
         },
     },
@@ -35,6 +36,7 @@ pub mod comment_commands;
 pub mod deletion_stats;
 pub mod directives;
 pub mod if_trace;
+pub mod image_resize;
 pub mod parsed_file;
 
 type CompareResult = Result<HashMap<String, Option<PageDiffs>>>;
@@ -92,6 +94,8 @@ pub struct Submission {
     file_renames: FileRenames,
     /// Values of custom conditionals across files, traced while compiling.
     if_trace: IfTrace,
+    /// Sizes that images are resized to, by relative path (with `resize_images`).
+    image_plans: HashMap<PathBuf, ResizePlan>,
     /// Relative paths of the files that the scan of the input project found.
     /// `None` until [`Self::scan`] has run.
     scanned_files: Option<Vec<PathBuf>>,
@@ -214,6 +218,7 @@ impl Submission {
             deletion_stats: DeletionStats::default(),
             file_renames: FileRenames::default(),
             if_trace: IfTrace::default(),
+            image_plans: HashMap::new(),
             scanned_files: None,
         })
     }
@@ -832,6 +837,52 @@ impl Submission {
         Ok(())
     }
 
+    /// Decides which used images are downscaled and to which size, based on how large they
+    /// are rendered in the PDFs of the original project (see [`image_resize`]).
+    fn plan_image_resizing(&mut self) {
+        info!("Measuring the rendered size of images");
+
+        let used = |file: &SourceFile| self.recorder_inputs.contains(file);
+        let images: Vec<&SourceFile> = self
+            .initial_file_list
+            .iter()
+            .filter_map(|parsed| match parsed {
+                ParsedFile::Image(image) if used(&image.source_file) => Some(&image.source_file),
+                _ => None,
+            })
+            .collect();
+        let sources: Vec<&[u8]> = self
+            .initial_file_list
+            .iter()
+            .filter_map(|parsed| match parsed {
+                ParsedFile::LatexLike(file) if used(&file.source_file) => {
+                    Some(file.original_content.as_slice())
+                }
+                _ => None,
+            })
+            .collect();
+        let pdfs: Vec<PathBuf> = self
+            .get_mains()
+            .iter()
+            .map(|main| main.full().with_extension("pdf"))
+            .filter(|pdf| pdf.exists())
+            .collect();
+
+        if pdfs.is_empty() {
+            warn!("Not resizing images: the original project did not produce a PDF");
+            return;
+        }
+
+        self.image_plans = image_resize::plan(
+            &images,
+            &sources,
+            &pdfs,
+            ResizeSettings {
+                target_dpi: self.cleaner_config.target_dpi,
+            },
+        );
+    }
+
     /// Determines which files are renamed in the cleaned project.
     ///
     /// arXiv replaces spaces in file names with underscores, which breaks references
@@ -984,6 +1035,7 @@ impl Submission {
                             &self.file_renames,
                             &comment_commands,
                             &self.if_trace,
+                            &self.image_plans,
                         )?;
                     } else {
                         parsed.copy_raw_to(&target, &self.file_renames)?;
@@ -1170,6 +1222,17 @@ impl Submission {
     }
 
     pub fn compare(&self) -> CompareResult {
+        self.compare_pages(false)
+    }
+
+    /// Like [`Self::compare`], but pages that do not differ are included in the result
+    /// as well, marked as identical, so e.g. an image of them can be written even when
+    /// the comparison found no problem.
+    pub fn compare_all_pages(&self) -> CompareResult {
+        self.compare_pages(true)
+    }
+
+    fn compare_pages(&self, keep_identical: bool) -> CompareResult {
         use std::process::{Command, Stdio};
         use walkdir::WalkDir;
 
@@ -1271,7 +1334,11 @@ impl Submission {
                 // their position and size can be compared.
                 let mask_images =
                     self.cleaner_config.strip_exif || self.cleaner_config.resize_images;
-                let r = PixelPerfect::diff_with(&original, &new_version, mask_images)?;
+                let r = if keep_identical {
+                    PixelPerfect::diff_all_pages(&original, &new_version, mask_images)?
+                } else {
+                    PixelPerfect::diff_with(&original, &new_version, mask_images)?
+                };
 
                 Ok((f.relative().display().to_string(), Some(r)))
             })
@@ -1339,6 +1406,11 @@ impl Submission {
 
         // Replace spaces in file names of the tar archive, as arXiv would do on upload.
         self.determine_file_renames();
+
+        // Measure how large images are rendered, to downscale them accordingly.
+        if self.cleaner_config.resize_images {
+            self.plan_image_resizing();
+        }
 
         // Copy only the files that were actually used into the cleaned output directory.
         info!("Copying cleaned project");
