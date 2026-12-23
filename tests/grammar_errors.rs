@@ -339,4 +339,30 @@ Text
             "\\graphicspath{figs/}\n\\graphicspath{\\mydirs}\nText\n"
         );
     }
+
+    /// Key-value options may end with a comma and a value may be empty (arXiv 2303.12712).
+    #[test]
+    fn key_value_trailing_comma_and_empty_value() {
+        let input = br#"\usepackage[
+    margin=1.5cm,
+    includefoot,
+]{geometry}
+\begin{minted}[breaklines, breaksymbol=, baselinestretch=1, fontsize=\tiny]{python}
+x = 1 # comment
+\end{minted}
+"#;
+        let tree = parse(input).unwrap();
+        let (stripped, deletion_stats) = ContentStripper::clean(
+            input,
+            tree.root_node(),
+            "test.tex",
+            Arc::new(CleanerConfig::default()),
+        )
+        .unwrap();
+
+        assert!(deletion_stats.grammar_errors.is_empty());
+        let stripped = stripped.unwrap();
+        assert!(stripped.contains_slice(b"breaksymbol=, baselinestretch=1"));
+        assert!(stripped.contains_slice(b"x = 1 # comment"));
+    }
 }

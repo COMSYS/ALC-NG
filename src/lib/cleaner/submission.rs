@@ -1137,17 +1137,6 @@ impl Submission {
     }
 
     pub fn compare(&self) -> CompareResult {
-        self.compare_pages(false)
-    }
-
-    /// Like [`Self::compare`], but pages that do not differ are included in the result
-    /// as well, marked as identical, so e.g. an image of them can be written even when
-    /// the comparison found no problem.
-    pub fn compare_all_pages(&self) -> CompareResult {
-        self.compare_pages(true)
-    }
-
-    fn compare_pages(&self, keep_identical: bool) -> CompareResult {
         use std::process::{Command, Stdio};
         use walkdir::WalkDir;
 
@@ -1249,11 +1238,7 @@ impl Submission {
                 // their position and size can be compared.
                 let mask_images =
                     self.cleaner_config.strip_exif || self.cleaner_config.resize_images;
-                let r = if keep_identical {
-                    PixelPerfect::diff_all_pages(&original, &new_version, mask_images)?
-                } else {
-                    PixelPerfect::diff_with(&original, &new_version, mask_images)?
-                };
+                let r = PixelPerfect::diff_with(&original, &new_version, mask_images)?;
 
                 Ok((f.relative().display().to_string(), Some(r)))
             })
@@ -1329,13 +1314,9 @@ impl Submission {
         info!("Copying cleaned project");
         self.copy_and_clean()?;
 
-        // Scramble timestamps of newly created files
-        info!("Scrambling timestamps");
-        self.scramble_timestamps()?;
-
-        // Create a tar archive if set using CONFIG
-        self.pack_as_tar()?;
-
+        // Strip the metadata before packing, so the archive contains the stripped files that
+        // are also compared against the original. This has to happen before the timestamps are
+        // scrambled, as exiftool sets the modification time of every file it rewrites.
         if self.cleaner_config.strip_exif {
             exif_tool::clean_inplace(
                 &self.target_path,
@@ -1345,6 +1326,13 @@ impl Submission {
         } else {
             trace!("EXIF stripping skipped (not configured)");
         }
+
+        // Scramble timestamps of newly created files
+        info!("Scrambling timestamps");
+        self.scramble_timestamps()?;
+
+        // Create a tar archive if set using CONFIG
+        self.pack_as_tar()?;
 
         Ok(())
     }
