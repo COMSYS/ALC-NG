@@ -36,6 +36,7 @@ dependencies = [
  "log",
  "pdfium-render",
  "png",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

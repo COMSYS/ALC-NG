@@ -334,3 +334,41 @@ Math environment
       (curly_group_text
         (text
           (word))))))
+
+================================================================================
+Minted environment with empty option value
+================================================================================
+
+\begin{minted}[breaklines, breaksymbol=, fontsize=\tiny]{python}
+x = 1
+\end{minted}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (minted_environment
+    (begin
+      (curly_group_text
+        (text
+          (word)))
+      (brack_group_key_value
+        (key_value_pair
+          (text
+            (word)))
+        (key_value_pair
+          (text
+            (word)))
+        (key_value_pair
+          (text
+            (word))
+          (value
+            (generic_command
+              (command_name)))))
+      (curly_group_text
+        (text
+          (word))))
+    (source_code)
+    (end
+      (curly_group_text
+        (text
+          (word))))))

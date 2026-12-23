@@ -242,4 +242,48 @@ Hello World!
         // would not show up here at all.
         assert!(was_reported_unused(&submission, ".latexmkrc"));
     }
+
+    /// Scans a project that ignores `build/` and whose 00README declares `declared`.
+    fn scan_with_declared(declared: &str) -> anyhow::Result<()> {
+        let readme =
+            format!(r#"{{"sources": [{{"filename": "{declared}", "usage": "include"}}]}}"#);
+        let project = write_project(&[
+            ("00README.json", readme.as_bytes()),
+            ("main.tex", b"main"),
+            ("figs/a.txt", b"a"),
+            ("build/b.txt", b"b"),
+            (".gitignore", b"build/\n"),
+        ]);
+        let target = temp_dir::TempDir::with_prefix("alc-ng-test-").unwrap();
+
+        alc_ng::cleaner::submission::Submission::new(
+            std::sync::Arc::new(config()),
+            project.path(),
+            target.path(),
+            "latexmk",
+            &vec![],
+        )
+        .unwrap()
+        .scan()
+    }
+
+    /// Only declared files that exist but were skipped stop the run, however
+    /// their path is spelled.
+    #[test]
+    fn declared_paths_are_resolved() {
+        for scanned in [
+            "main.tex",
+            "./main.tex",
+            "figs/../main.tex",
+            "figs/a.txt",
+            "missing.txt",
+        ] {
+            scan_with_declared(scanned).unwrap();
+        }
+        // Files in a skipped directory are skipped as well
+        for skipped in ["build/b.txt", "./build/b.txt"] {
+            let err = scan_with_declared(skipped).unwrap_err().to_string();
+            assert!(err.contains("--no-ignore"), "error lacks the hint: {err}");
+        }
+    }
 }

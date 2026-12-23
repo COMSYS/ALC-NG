@@ -7,7 +7,11 @@ authors = ["David Schütte <david.schuette@rwth-aachen.de>"]
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/COMSYS/ALC-NG"
-include = ["/external/pdfium/**/*.dll", "/external/pdfium/**/*.dylib", "/external/pdfium/**/*.so"]
+include = [
+    "/external/pdfium/**/*.dll",
+    "/external/pdfium/**/*.dylib",
+    "/external/pdfium/**/*.so",
+]
 
 [[bin]]
 name = "alc-ng"
@@ -16,7 +20,7 @@ path = "src/cleaner/main.rs"
 [lib]
 name = "alc_ng"
 path = "src/lib/lib.rs"
-crate-type = ["lib","cdylib"]
+crate-type = ["lib", "cdylib"]
 
 [dependencies]
 anyhow = "1.0.102"
@@ -32,9 +36,10 @@ image = "0.25.10"
 indicatif = "0.18.4"
 itertools = "0.14.0"
 log = { version = "0.4.29", features = ["std"] }
-pdfium-render = {version = "0.9.1", features = ["image_025"]}
+pdfium-render = { version = "0.9.1", features = ["image_025"] }
 # Same version as used by `image`; needed to keep the pHYs and color chunks of resized PNGs
 png = "0.18.1"
+rayon = "1.12.0"
 regex = "1.12.3"
 serde = { version = "1.0.228", features = ["derive"] }
 sha3 = "0.11"
