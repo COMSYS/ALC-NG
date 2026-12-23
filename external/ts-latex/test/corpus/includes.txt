@@ -272,3 +272,52 @@ Include keywords as command names
     (curly_group
       (text
         (word)))))
+
+================================================================================
+Package include with trailing comma in options
+================================================================================
+
+\usepackage[
+  margin=1.5cm,
+  includefoot,
+]{geometry}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (package_include
+    (brack_group_key_value
+      (key_value_pair
+        (text
+          (word))
+        (value
+          (text
+            (word))))
+      (key_value_pair
+        (text
+          (word))))
+    (curly_group_path_list
+      (path))))
+
+================================================================================
+Package include with empty option value
+================================================================================
+
+\usepackage[foo=, bar=baz]{qux}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (package_include
+    (brack_group_key_value
+      (key_value_pair
+        (text
+          (word)))
+      (key_value_pair
+        (text
+          (word))
+        (value
+          (text
+            (word)))))
+    (curly_group_path_list
+      (path))))

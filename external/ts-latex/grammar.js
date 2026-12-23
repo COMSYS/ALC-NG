@@ -388,7 +388,7 @@ module.exports = grammar({
       seq('{', field('command', choice($.command_name, $.active_character)), '}'),
 
     curly_group_key_value: $ =>
-      seq('{', sepBy(field('pair', $.key_value_pair), ','), '}'),
+      seq('{', sepBy(field('pair', $.key_value_pair), ','), optional(','), '}'),
 
     curly_group_glob_pattern: $ =>
       seq('{', field('pattern', $.glob_pattern), '}'),
@@ -416,7 +416,7 @@ module.exports = grammar({
     brack_group_argc: $ => seq('[', field('value', $.argc), ']'),
 
     brack_group_key_value: $ =>
-      seq('[', sepBy(field('pair', $.key_value_pair), ','), ']'),
+      seq('[', sepBy(field('pair', $.key_value_pair), ','), optional(','), ']'),
 
     //--- Text
 
@@ -486,8 +486,12 @@ module.exports = grammar({
 
     //--- Key / Value
 
+    // The value may be empty, e.g. `breaksymbol=` in the options of minted
     key_value_pair: $ =>
-      seq(field('key', $.text), optional(seq('=', field('value', $.value)))),
+      seq(
+        field('key', $.text),
+        optional(seq('=', optional(field('value', $.value)))),
+      ),
 
     value: $ => repeat1(choice($._text_content, $.brack_group)),
 
