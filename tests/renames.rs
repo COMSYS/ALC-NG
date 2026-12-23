@@ -4,9 +4,10 @@ mod common;
 mod tests {
     use crate::common::{is_pixel_identical, png, run_cleaner, write_project};
 
-    use alc_ng::cleaner::config::CleanerConfig;
+    use alc_ng::cleaner::{config::CleanerConfig, submission::Submission};
     use alc_ng::helper::ContainsByteSlice;
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
+    use temp_dir::TempDir;
 
     const BIB: &[u8] = br"@book{knuth,
   author = {Donald E. Knuth},
@@ -199,5 +200,98 @@ Hello World!
         result.unwrap();
 
         assert!(is_pixel_identical(&submission));
+    }
+
+    /// Scans the project without compiling it and counts the renamable files.
+    fn renamable_file_count(files: &[(&str, &[u8])], no_ignore: bool) -> usize {
+        let project = write_project(files);
+        let target = TempDir::with_prefix("alc-ng-test-").unwrap();
+        let config = CleanerConfig {
+            no_ignore,
+            ..Default::default()
+        };
+
+        let mut submission = Submission::new(
+            Arc::new(config),
+            project.path(),
+            target.path(),
+            "latexmk",
+            &vec![],
+        )
+        .unwrap();
+        submission.scan().unwrap();
+        submission.renamable_file_count()
+    }
+
+    #[test]
+    fn counts_files_that_would_be_renamed() {
+        let files: &[(&str, &[u8])] = &[
+            ("main.tex", b""),
+            ("a b.tex", b""),
+            ("sub dir/c.tex", b""),
+            ("x y.png", b""),
+            ("x_y.png", b""),
+        ];
+
+        // `a b.tex` and `sub dir/c.tex`: `x y.png` is not renamed as `x_y.png` exists, and
+        // directories do not count on their own. Files count whether the build uses them or not.
+        assert_eq!(renamable_file_count(files, false), 2);
+    }
+
+    /// Ignored and hidden files never enter the cleaned project, so they are
+    /// not counted; `no_ignore` scans them and counts them again.
+    #[test]
+    fn ignored_and_hidden_files_are_not_counted() {
+        let files: &[(&str, &[u8])] = &[
+            ("main.tex", b""),
+            ("a b.tex", b""),
+            ("ignored/x y.tex", b""),
+            (".hid/y z.tex", b""),
+            (".gitignore", b"ignored/\n"),
+        ];
+
+        // Only `a b.tex`: `ignored/` is gitignored and `.hid` is hidden.
+        assert_eq!(renamable_file_count(files, false), 1);
+        // With `no_ignore`, `ignored/x y.tex` and `.hid/y z.tex` are scanned too.
+        assert_eq!(renamable_file_count(files, true), 3);
+    }
+
+    /// Renaming can be enabled after the scan, and `run` reuses the scan.
+    #[test]
+    fn renaming_can_be_enabled_after_the_scan() {
+        let project = write_project(&[
+            (
+                "main.tex",
+                br"\documentclass{article}
+\begin{document}
+\input{a b}
+\end{document}
+",
+            ),
+            ("a b.tex", b"Spaced.\n"),
+        ]);
+        let target = TempDir::with_prefix("alc-ng-test-").unwrap();
+
+        let mut submission = Submission::new(
+            Arc::new(CleanerConfig {
+                rename_files: false,
+                ..config()
+            }),
+            project.path(),
+            target.path(),
+            "latexmk",
+            &vec![],
+        )
+        .unwrap();
+        submission.scan().unwrap();
+        // Files added after the scan are not picked up, as `run` does not scan again
+        std::fs::write(project.path().join("late.tex"), b"late").unwrap();
+        submission.enable_renaming();
+        submission.run().unwrap();
+
+        assert!(!submission.cache_path().join("late.tex").exists());
+        assert!(target.path().join("a_b.tex").is_file());
+        assert!(!target.path().join("a b.tex").exists());
+        assert!(read(target.path().join("main.tex")).contains_slice(br"\input{a_b}"));
     }
 }

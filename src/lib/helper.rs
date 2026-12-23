@@ -19,6 +19,6 @@ pub use image_diff::{image_diff, parse_hex_color};
 pub use is_newline::is_newline;
 pub use latexmk_bib_parser::{find_referenced_bibs, find_referenced_bsts};
 pub use node_empty::is_empty;
-pub use scan::{project_walker, skipped_paths};
+pub use scan::project_walker;
 pub use source_file::GroupSourceFiles;
 pub use source_file::SourceFile;

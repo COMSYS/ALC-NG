@@ -9,10 +9,7 @@
 
 use ignore::WalkBuilder;
 use log::{debug, warn};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 /// The whitelist rule that keeps `.latexmkrc` (a hidden dotfile) in the scan.
 /// latexmk reads this file from the working directory of the cached project,
@@ -95,65 +92,10 @@ fn whitelist_latexmkrc(builder: &mut WalkBuilder) {
     }
 }
 
-/// Returns the relative paths under `root` that [`project_walker`] skipped.
-///
-/// `visited` must contain every relative path the walker yielded. The input
-/// tree is walked plainly and compared against it: entries the walker did not
-/// yield were skipped by the ignore rules. Skipped directories are not
-/// descended into, as everything below them is skipped because of them.
-pub fn skipped_paths(root: &Path, visited: &HashSet<PathBuf>) -> Vec<PathBuf> {
-    let mut skipped = Vec::new();
-    collect_skipped(root, root, visited, &mut skipped);
-    skipped.sort();
-    skipped
-}
-
-/// Walks `directory` plainly and collects the entries the scan skipped.
-fn collect_skipped(
-    directory: &Path,
-    root: &Path,
-    visited: &HashSet<PathBuf>,
-    skipped: &mut Vec<PathBuf>,
-) {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(err) => {
-            // Unreadable directories are already reported by the scan itself.
-            debug!(
-                "Could not read {} while collecting skipped entries: {}",
-                directory.display(),
-                err
-            );
-            return;
-        }
-    };
-
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        let Ok(relative) = path.strip_prefix(root) else {
-            continue;
-        };
-
-        if visited.contains(relative) {
-            // The scan walked this entry; descend into it to find skips inside.
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-                collect_skipped(&path, root, visited, skipped);
-            }
-        } else {
-            debug!("Skipping ignored entry: {}", relative.display());
-            skipped.push(relative.to_path_buf());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{project_walker, skipped_paths};
-    use std::{
-        collections::HashSet,
-        fs,
-        path::{Path, PathBuf},
-    };
+    use super::project_walker;
+    use std::{fs, path::Path};
     use temp_dir::TempDir;
 
     /// Writes the files (relative path and content) into a new temporary project.
@@ -275,32 +217,5 @@ mod tests {
         assert!(yielded(".git/HEAD"));
         assert!(yielded(".DS_Store"));
         assert!(yielded("secret.tex"));
-    }
-
-    /// `skipped_paths` reports the entries the walker skipped; skipped
-    /// directories are reported once, without their contents.
-    #[test]
-    fn skipped_paths_reports_what_the_walker_skipped() {
-        let dir = write_project(&[
-            ("main.tex", b"main"),
-            (".latexmkrc", b"$pdflatex = 'xelatex';"),
-            ("secret.tex", b"secret"),
-            ("build/out.aux", b"aux"),
-            (".gitignore", b"secret.tex\nbuild/\n"),
-        ]);
-        let root = dir.path();
-
-        let visited: HashSet<PathBuf> = project_walker(root, false)
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.path().strip_prefix(root).ok().map(Path::to_path_buf))
-            .collect();
-
-        let skipped = skipped_paths(root, &visited);
-        let skipped: Vec<&str> = skipped.iter().map(|p| p.to_str().unwrap()).collect();
-
-        // `.gitignore` itself is hidden and skipped, `build/` and `secret.tex`
-        // are gitignored. The contents of `build/` are skipped because of the
-        // directory, and the whitelisted `.latexmkrc` is not skipped at all.
-        assert_eq!(skipped, vec![".gitignore", "build", "secret.tex"]);
     }
 }

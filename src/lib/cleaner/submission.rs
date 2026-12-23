@@ -27,7 +27,7 @@ use crate::{
     },
     compare::{PageDiffs, PixelPerfect},
     exif_tool,
-    helper::{SourceFile, find_mains, find_referenced_bsts, project_walker, skipped_paths},
+    helper::{SourceFile, find_mains, find_referenced_bsts, project_walker},
     progress::CompilationSpinner,
 };
 
@@ -92,10 +92,12 @@ pub struct Submission {
     file_renames: FileRenames,
     /// Values of custom conditionals across files, traced while compiling.
     if_trace: IfTrace,
-    /// Entries of the input project that the scan skipped because git would
-    /// ignore them or because they are hidden (see
-    /// [`crate::helper::project_walker`]). Empty with `no_ignore`.
-    skipped_paths: Vec<PathBuf>,
+    /// Relative paths of the files that the scan of the input project found.
+    /// `None` until [`Self::scan`] has run.
+    scanned_files: Option<Vec<PathBuf>>,
+    /// Whether files are renamed in the cleaned project. Initialized from
+    /// [`CleanerConfig::rename_files`], see [`Self::enable_renaming`].
+    rename_files: bool,
 }
 
 impl Submission {
@@ -193,6 +195,7 @@ impl Submission {
         trace!("Created/verified cache directory: {:?}", cache_dir.path());
 
         Ok(Self {
+            rename_files: cleaner_config.rename_files,
             cleaner_config,
             input_path,
             target_path,
@@ -211,7 +214,7 @@ impl Submission {
             deletion_stats: DeletionStats::default(),
             file_renames: FileRenames::default(),
             if_trace: IfTrace::default(),
-            skipped_paths: Vec::new(),
+            scanned_files: None,
         })
     }
 
@@ -233,13 +236,47 @@ impl Submission {
         self.possible_main_files.clone()
     }
 
+    /// Scans the input project and copies it into the cache.
+    ///
+    /// [`Self::run`] does this on its own. Call it beforehand to inspect the
+    /// project (see [`Self::renamable_file_count`]) before it is cleaned; the
+    /// project is only scanned once.
+    ///
+    /// # Errors
+    /// Fails if the 00README declares a file that the scan skipped.
+    pub fn scan(&mut self) -> Result<()> {
+        if self.scanned_files.is_none() {
+            self.create_caches();
+        }
+
+        // A declared file that the scan skipped would silently break the
+        // compilation, so stop before anything is compiled.
+        self.check_declared_files_not_skipped()
+    }
+
+    /// Counts the scanned files that renaming would affect, i.e. files whose
+    /// path contains spaces. Returns 0 before [`Self::scan`] has run.
+    ///
+    /// Files count whether the build uses them or not, as this is not known
+    /// before the project is compiled.
+    pub fn renamable_file_count(&self) -> usize {
+        FileRenames::new(self.scanned_files.iter().flatten().map(PathBuf::as_path))
+            .iter()
+            .count()
+    }
+
+    /// Enables renaming even if [`CleanerConfig::rename_files`] is not set.
+    /// Has to be called before [`Self::run`].
+    pub fn enable_renaming(&mut self) {
+        self.rename_files = true;
+    }
+
     /// Creates a temporary cache of the project by copying all input files into
     /// a temporary directory while building an internal list of parsed files.
     ///
     /// The scan is ripgrep-style: entries that git would ignore and hidden
     /// files (including `.git`) are skipped and never enter the cache, unless
-    /// `no_ignore` is set. The skipped entries are stored in
-    /// [`Self::skipped_paths`] for the 00README safety net in [`Self::run`].
+    /// `no_ignore` is set.
     fn create_caches(&mut self) {
         use std::fs::{copy, create_dir_all};
 
@@ -252,8 +289,10 @@ impl Submission {
         // (ripgrep-style), or every entry with `no_ignore`.
         let walker = project_walker(&self.input_path, self.cleaner_config.no_ignore);
 
-        // Collect the scanned entries; their relative paths identify which
-        // entries the ignore rules skipped.
+        if !self.cleaner_config.no_ignore {
+            info!("Ignored and hidden files are skipped; re-run with --no-ignore to include them");
+        }
+
         let entries: Vec<_> = walker
             // Filter out entries that failed to read, logging any errors.
             .filter_map(|entry| match entry {
@@ -273,19 +312,18 @@ impl Submission {
             })
             .collect();
 
-        let visited: HashSet<PathBuf> = entries
-            .iter()
-            .filter_map(|entry| entry.path().strip_prefix(&self.input_path).ok())
-            .map(PathBuf::from)
-            .collect();
-        self.skipped_paths = skipped_paths(&self.input_path, &visited);
-
-        if !self.skipped_paths.is_empty() {
-            info!(
-                "Skipped {} ignored or hidden file(s) and director(ies); re-run with --no-ignore to include them",
-                self.skipped_paths.len()
-            );
-        }
+        self.scanned_files = Some(
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_file())
+                })
+                .filter_map(|entry| entry.path().strip_prefix(&self.input_path).ok())
+                .map(PathBuf::from)
+                .collect(),
+        );
 
         // Build the list of initial files by walking the directory tree,
         // copying files into the cache, and creating ParsedFile instances.
@@ -359,32 +397,27 @@ impl Submission {
     /// cache, so the compilation would silently miss it. Whether the ignore
     /// rules are intended cannot be known, so the run stops with a hint
     /// instead of producing an archive that is missing declared files.
+    ///
+    /// The paths are looked up in the cache instead of being compared to the
+    /// scanned paths, so that the file system resolves spellings such as
+    /// `./main.tex`. With `no_ignore` nothing is skipped.
     fn check_declared_files_not_skipped(&self) -> Result<()> {
-        if let Some(zzrm) = &self.zzrm {
-            let skipped: HashSet<&PathBuf> = self.skipped_paths.iter().collect();
+        if self.cleaner_config.no_ignore {
+            return Ok(());
+        }
 
-            for declared in zzrm.sources.keys() {
-                let relative = Path::new(declared);
-
-                // A file that is not in the project at all is not the scan's
-                // doing; missing files are reported by the compilation.
-                if !self.input_path.join(relative).exists() {
-                    continue;
-                }
-
-                // The file was skipped, or it lies in a directory that was
-                // skipped (skipped directories are not descended into).
-                if relative
-                    .ancestors()
-                    .any(|ancestor| skipped.contains(&ancestor.to_path_buf()))
-                {
-                    bail!(
-                        "The 00README declares {:?}, but the scan skipped it because it \
-                         is ignored or hidden (git rules apply). Re-run with --no-ignore \
-                         to include ignored files in the scan",
-                        declared
-                    );
-                }
+        for declared in self.zzrm.iter().flat_map(|zzrm| zzrm.sources.keys()) {
+            // A file that is not in the project at all is not the scan's
+            // doing; missing files are reported by the compilation.
+            if self.input_path.join(declared).exists()
+                && !self.cache_path.path().join(declared).exists()
+            {
+                bail!(
+                    "The 00README declares {:?}, but the scan skipped it because it \
+                     is ignored or hidden (git rules apply). Re-run with --no-ignore \
+                     to include ignored files in the scan",
+                    declared
+                );
             }
         }
 
@@ -805,7 +838,7 @@ impl Submission {
     /// to these files. Thus, if renaming is enabled, we rename
     /// them ourselves and rewrite the references.
     fn determine_file_renames(&mut self) {
-        if !self.cleaner_config.rename_files {
+        if !self.rename_files {
             return;
         }
 
@@ -1250,13 +1283,10 @@ impl Submission {
     /// This method orchestrates cache creation, main file detection, LaTeX compilation,
     /// recorder parsing, bib reference determination, and file copying/cleaning.
     pub fn run(&mut self) -> Result<()> {
-        // Build caches by copying the input files into a temporary directory.
+        // Build caches by copying the input files into a temporary directory,
+        // unless the caller already did.
         info!("Cleaning project");
-        self.create_caches();
-
-        // A declared file that the scan skipped would silently break the
-        // compilation, so stop before anything is compiled.
-        self.check_declared_files_not_skipped()?;
+        self.scan()?;
 
         // Remove temporary files before trying to compile submission
         info!("Cleaning temporary files with latexmk");
