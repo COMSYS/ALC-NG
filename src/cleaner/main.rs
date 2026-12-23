@@ -343,22 +343,14 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
             let color = parse_hex_color(&CONFIG.diff_color)?;
             let pages: Vec<_> = res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)).collect();
 
-            // Drawing and encoding the images does not involve pdfium, so it can run on
-            // all cores. Rayon's work-stealing pool distributes the pages across all
-            // available workers and short-circuits on the first error.
-            let paths = pages
-                .iter()
-                .map(|(page, _)| CONFIG.target_path.join(format!("{}_{}.jpg", f, page)))
-                .collect::<Vec<_>>();
-            pages
-                .par_iter()
-                .zip(paths.par_iter())
-                .try_for_each(|((_, diff), path)| {
-                    diff.visualize(color)
-                        .save_with_format(path, image::ImageFormat::Jpeg)
-                })?;
+            pages.par_iter().try_for_each(|(page, diff)| {
+                let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
+                diff.visualize(color)
+                    .save_with_format(path, image::ImageFormat::Jpeg)
+            })?;
 
-            for ((page, diff), path) in pages.into_iter().zip(paths) {
+            for (page, diff) in pages.into_iter() {
+                let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
                 let content = match (&diff.left, &diff.right) {
                     (Some(_), Some(_)) => "image diff",
                     (Some(_), None) => "image of original version (cleaned did not have this page)",
