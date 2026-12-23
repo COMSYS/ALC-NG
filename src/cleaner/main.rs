@@ -7,6 +7,7 @@ use alc_ng::{
 use clap::{ArgAction, Parser, ValueHint};
 use itertools::Itertools;
 use log::{LevelFilter, info, trace, warn};
+use rayon::prelude::*;
 use std::{
     fs::remove_dir_all,
     path::PathBuf,
@@ -340,12 +341,16 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
             );
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
-            for (page, diff) in res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)) {
+            let pages: Vec<_> = res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)).collect();
+
+            pages.par_iter().try_for_each(|(page, diff)| {
                 let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
-
                 diff.visualize(color)
-                    .save_with_format(&path, image::ImageFormat::Jpeg)?;
+                    .save_with_format(path, image::ImageFormat::Jpeg)
+            })?;
 
+            for (page, diff) in pages.into_iter() {
+                let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
                 let content = match (&diff.left, &diff.right) {
                     (Some(_), Some(_)) => "image diff",
                     (Some(_), None) => "image of original version (cleaned did not have this page)",

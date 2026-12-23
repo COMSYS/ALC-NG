@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use image::{DynamicImage, Rgba, RgbaImage};
 
 /// Color used to paint over excluded regions before comparing pages.
@@ -62,15 +64,39 @@ impl RenderedPage {
         image
     }
 
-    fn is_excluded(&self, x: u32, y: u32) -> bool {
-        self.excluded.iter().any(|r| r.contains(x, y))
+    /// Like [`Self::masked`], but borrows the rendering instead of copying it if there
+    /// is nothing to paint over.
+    pub(crate) fn masked_view(&self) -> Cow<'_, RgbaImage> {
+        match self.image.as_rgba8() {
+            Some(image) if self.excluded.is_empty() => Cow::Borrowed(image),
+            _ => Cow::Owned(self.masked()),
+        }
     }
+}
 
-    fn is_on_excluded_border(&self, x: u32, y: u32) -> bool {
-        self.excluded
-            .iter()
-            .any(|r| r.on_border(x, y, EXCLUDED_OUTLINE_WIDTH))
+const FLAG_EXCLUDED: u8 = 1;
+const FLAG_BORDER: u8 = 2;
+
+/// Marks, for every pixel of a `width` x `height` image, whether it lies within an
+/// excluded region of any of `pages` and whether it is on the outline of one.
+fn region_flags(width: u32, height: u32, pages: &[&RenderedPage]) -> Vec<u8> {
+    let mut flags = vec![0u8; width as usize * height as usize];
+    for rect in pages.iter().flat_map(|p| &p.excluded) {
+        for y in rect.top..rect.bottom.min(height) {
+            for x in rect.left..rect.right.min(width) {
+                flags[y as usize * width as usize + x as usize] |= if rect.on_border(
+                    x,
+                    y,
+                    EXCLUDED_OUTLINE_WIDTH,
+                ) {
+                    FLAG_EXCLUDED | FLAG_BORDER
+                } else {
+                    FLAG_EXCLUDED
+                };
+            }
+        }
     }
+    flags
 }
 
 /// A page that differs between the left and right PDF (or exists in only one of them).
@@ -111,28 +137,38 @@ impl PageDiff {
             (None, None) => return DynamicImage::new_rgb8(0, 0),
         };
 
-        let (left_masked, right_masked) = (left.masked(), right.masked());
+        let (left_masked, right_masked) = (left.masked_view(), right.masked_view());
         let right_image = right.image.to_rgb8();
 
         let width = left_masked.width().max(right_masked.width());
         let height = left_masked.height().max(right_masked.height());
 
+        let (left_raw, right_raw) = (left_masked.as_raw(), right_masked.as_raw());
+        let (left_stride, right_stride) = (
+            left_masked.width() as usize * 4,
+            right_masked.width() as usize * 4,
+        );
+        let right_rgb = right_image.as_raw();
+        let right_rgb_stride = right_image.width() as usize * 3;
+
         compose(width, height, &[left, right], changed_color, |x, y| {
-            let in_bounds = |i: &RgbaImage| x < i.width() && y < i.height();
+            let (x, y) = (x as usize, y as usize);
+            let in_bounds = |i: &RgbaImage| x < i.width() as usize && y < i.height() as usize;
 
             if !in_bounds(&left_masked) || !in_bounds(&right_masked) {
                 return ([0; 3], true);
             }
 
-            let differs = left_masked
-                .get_pixel(x, y)
-                .0
+            let l = &left_raw[y * left_stride + x * 4..][..4];
+            let r = &right_raw[y * right_stride + x * 4..][..4];
+            let differs = l
                 .iter()
-                .zip(right_masked.get_pixel(x, y).0)
-                .any(|(l, r)| l.abs_diff(r) > self.tolerance);
+                .zip(r)
+                .any(|(l, r)| l.abs_diff(*r) > self.tolerance);
 
             // Show the original (unmasked) content of the cleaned version.
-            (right_image.get_pixel(x, y).0, differs)
+            let base = &right_rgb[y * right_rgb_stride + x * 3..][..3];
+            ([base[0], base[1], base[2]], differs)
         })
     }
 }
@@ -153,20 +189,32 @@ fn compose(
             as u8
     };
 
-    DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
-        if pages.iter().any(|p| p.is_on_excluded_border(x, y)) {
-            return image::Rgb(EXCLUDED_OVERLAY_COLOR);
-        }
+    let flags = region_flags(width, height, pages);
+    let mut buffer = Vec::with_capacity(flags.len() * 3);
 
-        let (base, differs) = pixel(x, y);
-        if differs {
-            image::Rgb(changed_color)
-        } else if pages.iter().any(|p| p.is_excluded(x, y)) {
-            image::Rgb([0, 1, 2].map(|i| blend(base[i], EXCLUDED_OVERLAY_COLOR[i])))
-        } else {
-            image::Rgb(base)
+    for y in 0..height {
+        for x in 0..width {
+            let flag = flags[y as usize * width as usize + x as usize];
+            if flag & FLAG_BORDER != 0 {
+                buffer.extend_from_slice(&EXCLUDED_OVERLAY_COLOR);
+                continue;
+            }
+
+            let (base, differs) = pixel(x, y);
+            if differs {
+                buffer.extend_from_slice(&changed_color);
+            } else if flag & FLAG_EXCLUDED != 0 {
+                buffer.extend([0, 1, 2].map(|i| blend(base[i], EXCLUDED_OVERLAY_COLOR[i])));
+            } else {
+                buffer.extend_from_slice(&base);
+            }
         }
-    }))
+    }
+
+    DynamicImage::ImageRgb8(
+        image::RgbImage::from_raw(width, height, buffer)
+            .expect("buffer holds exactly width * height pixels"),
+    )
 }
 
 #[cfg(test)]
