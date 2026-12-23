@@ -11,8 +11,8 @@ use image::DynamicImage;
 use itertools::Itertools;
 use log::warn;
 use pdfium_render::prelude::{
-    PdfMatrix, PdfPage, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon,
-    PdfPageRenderRotation, PdfQuadPoints, PdfRenderConfig, Pdfium,
+    PdfDocument, PdfMatrix, PdfPage, PdfPageObject, PdfPageObjectCommon, PdfPageObjectsCommon,
+    PdfPageRenderRotation, PdfPages, PdfQuadPoints, PdfRenderConfig, Pdfium,
 };
 use sha3::{Digest, Sha3_256};
 use temp_dir::TempDir;
@@ -29,6 +29,10 @@ static LIB_PATH: LazyLock<TempDir> = LazyLock::new(|| TempDir::with_prefix("alc_
 
 fn set_library() -> anyhow::Result<()> {
     use pdfium_render::prelude::*;
+
+    // Extracting and binding the library from several threads at once crashes.
+    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOADING.lock().unwrap_or_else(|e| e.into_inner());
 
     if BINDINGS.get().is_none() {
         let mut decoder = GzDecoder::new(DY_LIB_GZ);
@@ -107,53 +111,60 @@ impl PixelPerfect {
     where
         S: AsRef<Path>,
     {
+        let document = Self::load_document(src.as_ref())?;
+        let pages = document.pages();
+
+        Ok(Self::rendered_pages(pages, src.as_ref(), mask_images).collect())
+    }
+
+    pub(crate) fn load_document(src: &Path) -> Result<PdfDocument<'static>> {
         set_library()?;
         let pdfium = BINDINGS.get().unwrap();
 
-        let document = pdfium.load_pdf_from_file(src.as_ref().to_str().unwrap(), None)?;
+        Ok(pdfium.load_pdf_from_file(src.to_str().unwrap(), None)?)
+    }
 
-        let pages = document
-            .pages()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, page)| {
-                let image = match page
-                    .render_with_config(&RENDER_CONFIG)
-                    .and_then(|b| b.as_image())
-                {
-                    Ok(image) => image,
-                    Err(e) => {
-                        warn!(
-                            "Failed to render page {} of {:?}: {}",
-                            index + 1,
-                            src.as_ref(),
-                            e
-                        );
-                        return None;
-                    }
-                };
+    /// Lazily renders the pages of a document, one per iteration, so callers can drop a
+    /// rendering again before the next page is rendered. Pages that fail to render are
+    /// skipped.
+    fn rendered_pages<'a>(
+        pages: &'a PdfPages<'a>,
+        src: &'a Path,
+        mask_images: bool,
+    ) -> impl Iterator<Item = RenderedPage> + 'a {
+        pages.iter().enumerate().filter_map(move |(index, page)| {
+            let image = match page
+                .render_with_config(&RENDER_CONFIG)
+                .and_then(|b| b.as_image())
+            {
+                Ok(image) => image,
+                Err(e) => {
+                    warn!(
+                        "Failed to render page {} of {:?}: {}",
+                        index + 1,
+                        src,
+                        e
+                    );
+                    return None;
+                }
+            };
 
-                let excluded = if mask_images {
-                    image_regions(&page, image.width(), image.height()).unwrap_or_else(|e| {
-                        warn!(
-                            "Failed to locate images on page {} of {:?}: {}",
-                            index + 1,
-                            src.as_ref(),
-                            e
-                        );
-                        Vec::new()
-                    })
-                } else {
+            let excluded = if mask_images {
+                image_regions(&page, image.width(), image.height()).unwrap_or_else(|e| {
+                    warn!(
+                        "Failed to locate images on page {} of {:?}: {}",
+                        index + 1,
+                        src,
+                        e
+                    );
                     Vec::new()
-                };
+                })
+            } else {
+                Vec::new()
+            };
 
-                Some(RenderedPage { image, excluded })
-            })
-            .collect();
-
-        drop(document);
-
-        Ok(pages)
+            Some(RenderedPage { image, excluded })
+        })
     }
 
     /// Compares the rendered pages of both PDFs. With `mask_images`, the content of
@@ -183,10 +194,16 @@ impl PixelPerfect {
         mask_images: bool,
         keep_identical: bool,
     ) -> Result<PageDiffs> {
-        let left_pages =
-            Self::render_pages(left, mask_images).context("Failed to handle left images")?;
-        let right_pages =
-            Self::render_pages(right, mask_images).context("Failed to handle right images")?;
+        let left_document =
+            Self::load_document(left.as_ref()).context("Failed to handle left images")?;
+        let right_document =
+            Self::load_document(right.as_ref()).context("Failed to handle right images")?;
+        let (left_pages, right_pages) = (left_document.pages(), right_document.pages());
+
+        // Pages are rendered and compared one at a time, so pages without differences
+        // do not have to be held in memory unless they are kept.
+        let left_pages = Self::rendered_pages(left_pages, left.as_ref(), mask_images);
+        let right_pages = Self::rendered_pages(right_pages, right.as_ref(), mask_images);
 
         let tolerance = if mask_images {
             MASKED_CHANNEL_TOLERANCE
@@ -231,7 +248,7 @@ fn pages_equal(left: &RenderedPage, right: &RenderedPage, tolerance: u8) -> bool
         return left.image == right.image;
     }
 
-    let (left, right) = (left.masked(), right.masked());
+    let (left, right) = (left.masked_view(), right.masked_view());
 
     left.dimensions() == right.dimensions()
         && left

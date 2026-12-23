@@ -54,7 +54,7 @@ sha3 = "0.11"
 lto = true
 codegen-units = 1
 panic = "abort"
-opt-level = "z"
+opt-level = 3
 strip = true
 
 # Compile tree-sitter-generate with O3 to vastly speed up tree-sitter language compilation
