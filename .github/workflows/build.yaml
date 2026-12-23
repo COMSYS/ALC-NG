@@ -19,7 +19,42 @@ jobs:
         uses: TeX-Live/setup-texlive-action@eb78d21f41941476d9121e3a0abcab73265c876f # v4.1.1
         with:
           version: 2023
-          packages: scheme-full
+          # Only what the documents compiled by the tests need. tlmgr adds the
+          # dependencies that packages declare, but not all of them do. Extend
+          # this list when a test uses a new package.
+          packages: |
+            algorithmicx
+            algorithms
+            amscls
+            amsfonts
+            amsmath
+            bibtex
+            cite
+            cm-super
+            comment
+            courier
+            dvips
+            ec
+            epstopdf-pkg
+            etoolbox
+            float
+            graphics
+            hyperref
+            iftex
+            infwarerr
+            kvoptions
+            lastpage
+            latex-bin
+            latexmk
+            listings
+            preview
+            psnfss
+            standalone
+            times
+            todonotes
+            tools
+            wrapfig
+            xcolor
       - uses: rui314/setup-mold@v1
       - run: rustup update stable && rustup default stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
