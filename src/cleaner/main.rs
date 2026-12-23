@@ -324,9 +324,7 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
         let mut same = true;
         let mut has_fail = false;
 
-        // Keep pages without differences so an image of them is written as well, which
-        // helps debugging the comparison.
-        let comparison = submission.compare_all_pages()?;
+        let comparison = submission.compare()?;
 
         for (f, res) in comparison.into_iter() {
             let res = match res {
@@ -341,26 +339,17 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
                 continue;
             }
 
-            let differing_pages: Vec<usize> = res
-                .iter()
-                .filter(|(_, diff)| !diff.identical)
-                .map(|(page, _)| *page)
-                .sorted()
-                .collect();
+            same = false;
 
-            if !differing_pages.is_empty() {
-                same = false;
-
-                info!(
-                    "File {} has differing pages: {}",
-                    f,
-                    differing_pages
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
+            info!(
+                "File {} has differing pages: {}",
+                f,
+                res.keys()
+                    .sorted()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
             for (page, diff) in res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)) {
@@ -369,14 +358,9 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
                 diff.visualize(color)
                     .save_with_format(&path, image::ImageFormat::Jpeg)?;
 
-                let content = match (&diff.left, &diff.right, diff.identical) {
-                    (Some(_), Some(_), true) => {
-                        "image of cleaned version (identical to the original)"
-                    }
-                    (Some(_), Some(_), false) => "image diff",
-                    (Some(_), None, _) => {
-                        "image of original version (cleaned did not have this page)"
-                    }
+                let content = match (&diff.left, &diff.right) {
+                    (Some(_), Some(_)) => "image diff",
+                    (Some(_), None) => "image of original version (cleaned did not have this page)",
                     _ => "image of cleaned version (original did not have this page)",
                 };
                 let excluded = match diff.excluded_count() {
