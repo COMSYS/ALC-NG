@@ -1231,13 +1231,9 @@ impl Submission {
         info!("Copying cleaned project");
         self.copy_and_clean()?;
 
-        // Scramble timestamps of newly created files
-        info!("Scrambling timestamps");
-        self.scramble_timestamps()?;
-
-        // Create a tar archive if set using CONFIG
-        self.pack_as_tar()?;
-
+        // Strip the metadata before packing, so the archive contains the stripped files that
+        // are also compared against the original. This has to happen before the timestamps are
+        // scrambled, as exiftool sets the modification time of every file it rewrites.
         if self.cleaner_config.strip_exif {
             exif_tool::clean_inplace(
                 &self.target_path,
@@ -1247,6 +1243,13 @@ impl Submission {
         } else {
             trace!("EXIF stripping skipped (not configured)");
         }
+
+        // Scramble timestamps of newly created files
+        info!("Scrambling timestamps");
+        self.scramble_timestamps()?;
+
+        // Create a tar archive if set using CONFIG
+        self.pack_as_tar()?;
 
         Ok(())
     }
