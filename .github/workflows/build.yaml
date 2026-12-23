@@ -47,7 +47,9 @@ jobs:
             latex-bin
             latexmk
             listings
+            preview
             psnfss
+            standalone
             times
             todonotes
             tools
