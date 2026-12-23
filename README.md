@@ -147,6 +147,7 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 | `--resize-images` | | `false` | Downscale images to reduce file size |
 | `--im-size` | | `512` | Target image size in pixels (longest side) when resizing |
 | `--no-zzrm` | | `false` | Ignore an existing `00readme` file |
+| `--no-ignore` | | `false` | Scan every file and directory. By default, files that git would ignore (`.gitignore` rules) and hidden files such as `.git` are skipped, ripgrep-style |
 | `--tar` | | | Write a `.tar.gz` archive (use `-` to pipe to stdout). In an interactive terminal, suggests enabling `--rename-files` if any file name contains spaces |
 | `--rename-files` | | `false` | Replace spaces in file names with underscores (as arXiv does on upload) and update references to the renamed files |
 | `--skip-watermark` | | `false` | Do not add a watermark to cleaned files |
@@ -157,6 +158,7 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 ALC-NG combines several techniques to sanitize LaTeX projects while preserving the compiled output:
 
 - **Reliable unused-content analysis.** Compiles the project with a local LaTeX installation to determine which files are actually used, then parses each LaTeX file with [Tree-Sitter](https://tree-sitter.github.io/tree-sitter/) to strip unused parts. Tested on all 2.8M arXiv papers with an 85% success rate (as of December 2025, `alc-ng` 0.1.0).
+- **Ripgrep-style scanning.** The scan skips files and directories that git would ignore (`.gitignore`, `.git/info/exclude`, the global ignore file) as well as hidden files such as `.git`; pass `--no-ignore` to restore the full walk.
 - **Sensitive metadata removal.** Optionally uses exiftool to strip metadata from images and PDFs.
 - **Size optimization.** Resizes images to a configurable size and format; by default keeps only the generated `.bbl` instead of all `.bib` files.
 - **Validation.** Performs a pixel-perfect comparison between the original and cleaned PDFs to confirm correctness.
