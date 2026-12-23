@@ -60,9 +60,6 @@ pub struct Config {
     /// Resolution (in pixels per inch, as rendered in the PDF) that resized images keep at least.
     #[arg(long, default_value_t = 300)]
     pub target_dpi: u32,
-    /// Optional upper bound for the longest side of resized images (in pixels).
-    #[arg(long)]
-    pub im_size: Option<u32>,
     /// Also clean .sty and .cls latex files.
     #[arg(long, default_value_t = false)]
     pub clean_classes: bool,
@@ -99,7 +96,6 @@ impl Config {
             keep_bib: self.keep_bib,
             resize_images: self.resize_images,
             target_dpi: self.target_dpi,
-            im_size: self.im_size,
             clean_classes: self.clean_classes,
             no_zzrm: self.no_zzrm,
             no_ignore: self.no_ignore,
@@ -130,7 +126,6 @@ impl Config {
         trace!("  keep_bib: {}", self.keep_bib);
         trace!("  resize_images: {}", self.resize_images);
         trace!("  target_dpi: {}", self.target_dpi);
-        trace!("  im_size: {:?}", self.im_size);
         trace!("  clean_classes: {}", self.clean_classes);
         trace!("  no_zzrm: {}", self.no_zzrm);
         trace!("  no_ignore: {}", self.no_ignore);

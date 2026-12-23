@@ -879,7 +879,6 @@ impl Submission {
             &pdfs,
             ResizeSettings {
                 target_dpi: self.cleaner_config.target_dpi,
-                max_side: self.cleaner_config.im_size,
             },
         );
     }

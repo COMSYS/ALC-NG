@@ -431,8 +431,6 @@ fn measure_placements(
 pub struct ResizeSettings {
     /// Resolution (in pixels per inch, as rendered) that resized images keep at least.
     pub target_dpi: u32,
-    /// Upper bound for the longest side of resized images.
-    pub max_side: Option<u32>,
 }
 
 /// Decides which of the `images` are resized and to which size.
@@ -503,10 +501,7 @@ pub fn plan(
         let rendered_dpi = dpis.iter().copied().fold(f64::INFINITY, f64::min);
 
         // The largest placement decides how far the image can be reduced
-        let mut scale = settings.target_dpi as f64 / rendered_dpi;
-        if let Some(max_side) = settings.max_side {
-            scale = scale.min(max_side as f64 / info.width.max(info.height) as f64);
-        }
+        let scale = settings.target_dpi as f64 / rendered_dpi;
 
         let density = match info.density {
             Density::Missing if sets_image_resolution => Density::Unknown,

@@ -146,7 +146,6 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 | `--strip-exif` | | `false` | Strip EXIF metadata from images and PDFs |
 | `--resize-images` | | `false` | Downscale PNG and JPEG images to the resolution they are rendered at in the PDF, as far as possible without changing the layout (see [Resizing Images](#resizing-images)) |
 | `--target-dpi` | | `300` | Resolution (pixels per inch, as rendered) that resized images keep at least |
-| `--im-size` | | | Optional upper bound for the longest side of resized images, in pixels |
 | `--no-zzrm` | | `false` | Ignore an existing `00readme` file |
 | `--no-ignore` | | `false` | Scan every file and directory. By default, files that git would ignore (`.gitignore` rules) and hidden files such as `.git` are skipped, ripgrep-style |
 | `--tar` | | | Write a `.tar.gz` archive (use `-` to pipe to stdout). In an interactive terminal, suggests enabling `--rename-files` if any file name contains spaces |

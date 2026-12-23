@@ -10,8 +10,6 @@ pub struct CleanerConfig {
     /// Resolution (in pixels per inch, as rendered in the PDF) that resized images keep at
     /// least. Each image is reduced according to the size of its largest placement.
     pub target_dpi: u32,
-    /// Optional upper bound for the longest side of resized images (in pixels).
-    pub im_size: Option<u32>,
     /// Also clean .sty and .cls latex files.
     pub clean_classes: bool,
     /// Ignore the 00readme even though it is defined.
@@ -47,7 +45,6 @@ impl Default for CleanerConfig {
             keep_bib: false,
             resize_images: false,
             target_dpi: 300,
-            im_size: None,
             clean_classes: false,
             no_zzrm: false,
             no_ignore: false,
