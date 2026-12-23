@@ -22,6 +22,7 @@ use crate::{
             comment_commands::CommentCommands,
             deletion_stats::DeletionStats,
             if_trace::{IfTrace, PROBE_NAME, TRACE_EXTENSION, inject_probe},
+            image_resize::{ResizePlan, ResizeSettings},
             parsed_file::ParsedFile,
         },
     },
@@ -35,6 +36,7 @@ pub mod comment_commands;
 pub mod deletion_stats;
 pub mod directives;
 pub mod if_trace;
+pub mod image_resize;
 pub mod parsed_file;
 
 type CompareResult = Result<HashMap<String, Option<PageDiffs>>>;
@@ -96,6 +98,8 @@ pub struct Submission {
     /// ignore them or because they are hidden (see
     /// [`crate::helper::project_walker`]). Empty with `no_ignore`.
     skipped_paths: Vec<PathBuf>,
+    /// Sizes that images are resized to, by relative path (with `resize_images`).
+    image_plans: HashMap<PathBuf, ResizePlan>,
 }
 
 impl Submission {
@@ -212,6 +216,7 @@ impl Submission {
             file_renames: FileRenames::default(),
             if_trace: IfTrace::default(),
             skipped_paths: Vec::new(),
+            image_plans: HashMap::new(),
         })
     }
 
@@ -799,6 +804,53 @@ impl Submission {
         Ok(())
     }
 
+    /// Decides which used images are downscaled and to which size, based on how large they
+    /// are rendered in the PDFs of the original project (see [`image_resize`]).
+    fn plan_image_resizing(&mut self) {
+        info!("Measuring the rendered size of images");
+
+        let used = |file: &SourceFile| self.recorder_inputs.contains(file);
+        let images: Vec<&SourceFile> = self
+            .initial_file_list
+            .iter()
+            .filter_map(|parsed| match parsed {
+                ParsedFile::Image(image) if used(&image.source_file) => Some(&image.source_file),
+                _ => None,
+            })
+            .collect();
+        let sources: Vec<&[u8]> = self
+            .initial_file_list
+            .iter()
+            .filter_map(|parsed| match parsed {
+                ParsedFile::LatexLike(file) if used(&file.source_file) => {
+                    Some(file.original_content.as_slice())
+                }
+                _ => None,
+            })
+            .collect();
+        let pdfs: Vec<PathBuf> = self
+            .get_mains()
+            .iter()
+            .map(|main| main.full().with_extension("pdf"))
+            .filter(|pdf| pdf.exists())
+            .collect();
+
+        if pdfs.is_empty() {
+            warn!("Not resizing images: the original project did not produce a PDF");
+            return;
+        }
+
+        self.image_plans = image_resize::plan(
+            &images,
+            &sources,
+            &pdfs,
+            ResizeSettings {
+                target_dpi: self.cleaner_config.target_dpi,
+                max_side: self.cleaner_config.im_size,
+            },
+        );
+    }
+
     /// Determines which files are renamed in the cleaned project.
     ///
     /// arXiv replaces spaces in file names with underscores, which breaks references
@@ -951,6 +1003,7 @@ impl Submission {
                             &self.file_renames,
                             &comment_commands,
                             &self.if_trace,
+                            &self.image_plans,
                         )?;
                     } else {
                         parsed.copy_raw_to(&target, &self.file_renames)?;
@@ -1324,6 +1377,11 @@ impl Submission {
 
         // Replace spaces in file names of the tar archive, as arXiv would do on upload.
         self.determine_file_renames();
+
+        // Measure how large images are rendered, to downscale them accordingly.
+        if self.cleaner_config.resize_images {
+            self.plan_image_resizing();
+        }
 
         // Copy only the files that were actually used into the cleaned output directory.
         info!("Copying cleaned project");

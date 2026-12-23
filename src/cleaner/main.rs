@@ -52,13 +52,16 @@ pub struct Config {
     /// Preserve .bib files
     #[arg(long, default_value_t = false)]
     pub keep_bib: bool,
-    /// Resize images to preserve space
+    /// Downscale images to the resolution they are rendered at in the PDF (see
+    /// --target-dpi), as far as possible without changing the layout.
     #[arg(long, default_value_t = false)]
     pub resize_images: bool,
-    /// Size of the output images (in pixels, longest side).
-    /// Fine tune this to get as close to 10MB as possible.
-    #[arg(long, default_value_t = 512)]
-    pub im_size: u32,
+    /// Resolution (in pixels per inch, as rendered in the PDF) that resized images keep at least.
+    #[arg(long, default_value_t = 300)]
+    pub target_dpi: u32,
+    /// Optional upper bound for the longest side of resized images (in pixels).
+    #[arg(long)]
+    pub im_size: Option<u32>,
     /// Also clean .sty and .cls latex files.
     #[arg(long, default_value_t = false)]
     pub clean_classes: bool,
@@ -94,6 +97,7 @@ impl Config {
         CleanerConfig {
             keep_bib: self.keep_bib,
             resize_images: self.resize_images,
+            target_dpi: self.target_dpi,
             im_size: self.im_size,
             clean_classes: self.clean_classes,
             no_zzrm: self.no_zzrm,
@@ -124,7 +128,8 @@ impl Config {
         trace!("  strip_exif: {}", self.strip_exif);
         trace!("  keep_bib: {}", self.keep_bib);
         trace!("  resize_images: {}", self.resize_images);
-        trace!("  im_size: {}", self.im_size);
+        trace!("  target_dpi: {}", self.target_dpi);
+        trace!("  im_size: {:?}", self.im_size);
         trace!("  clean_classes: {}", self.clean_classes);
         trace!("  no_zzrm: {}", self.no_zzrm);
         trace!("  no_ignore: {}", self.no_ignore);

@@ -16,7 +16,7 @@ mod tests {
             clean_classes: false,
             exiftool_args: vec![],
             exiftool_cmd: "exiftool".to_string(),
-            im_size: 512,
+            im_size: None,
             keep_bib: false,
             no_zzrm: false,
             resize_images: false,

@@ -118,7 +118,7 @@ alc-ng ./my-latex-project -c
 alc-ng ./my-latex-project -v
 
 # Strip image metadata and downscale images
-alc-ng ./my-latex-project --strip-exif --resize-images --im-size 1024
+alc-ng ./my-latex-project --strip-exif --resize-images --target-dpi 300
 
 # Produce a ready-to-upload arXiv archive
 alc-ng ./my-latex-project --tar submission.tar.gz
@@ -144,8 +144,9 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 | `--exiftool-cmd` | | `exiftool` | exiftool binary to use |
 | `--exiftool-args` | | | Extra arguments passed to exiftool |
 | `--strip-exif` | | `false` | Strip EXIF metadata from images and PDFs |
-| `--resize-images` | | `false` | Downscale images to reduce file size |
-| `--im-size` | | `512` | Target image size in pixels (longest side) when resizing |
+| `--resize-images` | | `false` | Downscale PNG and JPEG images to the resolution they are rendered at in the PDF, as far as possible without changing the layout (see [Resizing Images](#resizing-images)) |
+| `--target-dpi` | | `300` | Resolution (pixels per inch, as rendered) that resized images keep at least |
+| `--im-size` | | | Optional upper bound for the longest side of resized images, in pixels |
 | `--no-zzrm` | | `false` | Ignore an existing `00readme` file |
 | `--no-ignore` | | `false` | Scan every file and directory. By default, files that git would ignore (`.gitignore` rules) and hidden files such as `.git` are skipped, ripgrep-style |
 | `--tar` | | | Write a `.tar.gz` archive (use `-` to pipe to stdout). In an interactive terminal, suggests enabling `--rename-files` if any file name contains spaces |
@@ -160,9 +161,17 @@ ALC-NG combines several techniques to sanitize LaTeX projects while preserving t
 - **Reliable unused-content analysis.** Compiles the project with a local LaTeX installation to determine which files are actually used, then parses each LaTeX file with [Tree-Sitter](https://tree-sitter.github.io/tree-sitter/) to strip unused parts. Tested on all 2.8M arXiv papers with an 85% success rate (as of December 2025, `alc-ng` 0.1.0).
 - **Ripgrep-style scanning.** The scan skips files and directories that git would ignore (`.gitignore`, `.git/info/exclude`, the global ignore file) as well as hidden files such as `.git`; pass `--no-ignore` to restore the full walk.
 - **Sensitive metadata removal.** Optionally uses exiftool to strip metadata from images and PDFs.
-- **Size optimization.** Resizes images to a configurable size and format; by default keeps only the generated `.bbl` instead of all `.bib` files.
+- **Size optimization.** Downscales images to the resolution they are rendered at, without changing the layout; by default keeps only the generated `.bbl` instead of all `.bib` files.
 - **Validation.** Performs a pixel-perfect comparison between the original and cleaned PDFs to confirm correctness.
 - **arXiv-ready packaging.** Cleaned projects can be emitted directly as `.tar.gz` archives.
+
+### Resizing Images
+
+With `--resize-images`, every PNG and JPEG is reduced to the resolution of its largest placement in the compiled PDF, but not below `--target-dpi` (300 by default). A thumbnail is reduced much further than a full-width figure. Images are never enlarged.
+
+TeX derives the natural size of an image from its pixel count and resolution, and every size it computes for the image depends on it, even with an explicit `width` (graphicx scales in fixed-point arithmetic). A resized image therefore keeps its natural size exactly: pixels and resolution are scaled by the same factor. pdfTeX reads resolutions in whole dpi, so only multiples of 1/gcd(width, height, dpi) are possible; if none reaches the target, the image is left unchanged.
+
+Everything else that affects rendering is kept: images are not rotated according to their EXIF orientation (TeX engines do not apply it), ICC profiles and PNG color chunks are copied, transparent images are resampled with premultiplied alpha, and CMYK JPEGs are left unchanged. A resized file that would not be smaller is not used. XeTeX reads PNG resolutions more precisely than pdfTeX, so the natural size of a resized PNG can differ there by a fraction of a point.
 
 ## Per-File Directives
 

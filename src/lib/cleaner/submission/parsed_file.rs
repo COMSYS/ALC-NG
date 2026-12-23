@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fmt::Debug,
     fs::read,
@@ -18,13 +19,13 @@ use crate::{
             deletion_stats::DeletionStats,
             directives::{FileDirectives, is_magic_comment, parse_directives},
             if_trace::{FileIfState, IfTrace, IfValue, IfValues},
+            image_resize::{self, ResizePlan},
         },
     },
     helper::{SourceFile, exception, is_empty, is_newline},
     parsing::{is_main_tex, parse},
 };
 use anyhow::{Context, Result, anyhow};
-use image::ImageDecoder;
 use log::{debug, info, trace, warn};
 use tree_sitter::{Node, Parser, Tree};
 
@@ -247,47 +248,42 @@ impl ImageFile {
         Ok(())
     }
 
-    /// Copies a cleaned (resized) version of the image to the target path.
-    fn copy_cleaned_to(&self, target: impl AsRef<Path>) -> Result<()> {
-        use image::{DynamicImage, ImageReader, imageops::FilterType};
-        use std::fs::File;
+    /// Copies the image to the target path, downscaled according to `plan` (see
+    /// [`image_resize`]). Without a plan, or if the resized file would not be smaller,
+    /// the image is copied unchanged.
+    fn copy_cleaned_to(&self, target: impl AsRef<Path>, plan: Option<&ResizePlan>) -> Result<()> {
+        let Some(plan) = plan else {
+            return self.copy_raw_to(target);
+        };
+        let name = self.source_file.relative().display();
+        let original = read(self.source_file.full())?;
 
-        // Read the image and detect its format.
-        let original = ImageReader::open(self.source_file.full())?.with_guessed_format()?;
-        let format = original.format().context(format!(
-            "Could not infer image format of file {}",
-            self.source_file.full().display(),
-        ))?;
-
-        // Decode the image and apply EXIF orientation if present.
-        let mut decoder = original.into_decoder()?;
-        let orientation = decoder.orientation()?;
-        let mut original = DynamicImage::from_decoder(decoder)?;
-        original.apply_orientation(orientation);
-
-        // Resize the image according to the configuration.
-        let img = original.resize(
-            self.cleaner_config.im_size,
-            self.cleaner_config.im_size,
-            FilterType::Gaussian,
-        );
-        let target = target.as_ref();
-
-        // Write the resized image to the target file.
-        let mut output_file = File::options()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(target)
-            .context(anyhow!(
-                "Unable to create target file at path {}",
-                target.display()
-            ))?;
-        img.write_to(&mut output_file, format)
-            .context(anyhow!("Failed to write file {}", target.display()))?;
-        output_file.flush()?;
-
-        Ok(())
+        match image_resize::resize(&original, plan) {
+            Ok(resized) if resized.len() < original.len() => {
+                info!(
+                    "Resizing {} from {}x{} to {}x{} ({:.0} to {:.0} dpi as rendered, {} to {} KiB)",
+                    name,
+                    plan.original.0,
+                    plan.original.1,
+                    plan.width,
+                    plan.height,
+                    plan.rendered_dpi,
+                    plan.rendered_dpi * plan.width as f64 / plan.original.0 as f64,
+                    original.len() / 1024,
+                    resized.len() / 1024,
+                );
+                std::fs::write(target.as_ref(), resized)
+                    .context(anyhow!("Failed to write file {}", target.as_ref().display()))
+            }
+            Ok(_) => {
+                debug!("Not resizing {name}: the resized file would not be smaller");
+                self.copy_raw_to(target)
+            }
+            Err(e) => {
+                warn!("Not resizing {name}: {e:#}");
+                self.copy_raw_to(target)
+            }
+        }
     }
 }
 
@@ -681,6 +677,7 @@ impl ParsedFile {
         file_renames: &FileRenames,
         comment_commands: &Arc<CommentCommands>,
         if_trace: &IfTrace,
+        image_plans: &HashMap<PathBuf, ResizePlan>,
     ) -> Result<()> {
         match self {
             ParsedFile::LatexLike(latex_like_file) => latex_like_file.copy_cleaned_to(
@@ -699,7 +696,7 @@ impl ParsedFile {
             }
             ParsedFile::Image(sf) => {
                 if sf.cleaner_config.resize_images {
-                    sf.copy_cleaned_to(target)
+                    sf.copy_cleaned_to(target, image_plans.get(sf.source_file.relative()))
                 } else {
                     sf.copy_raw_to(target)
                 }
