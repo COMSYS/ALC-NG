@@ -174,26 +174,6 @@ impl PixelPerfect {
         right: T,
         mask_images: bool,
     ) -> Result<PageDiffs> {
-        Self::diff_pages(left, right, mask_images, false)
-    }
-
-    /// Like [`Self::diff_with`], but pages that do not differ are kept as well, marked
-    /// with [`PageDiff::identical`], so e.g. an image of them can be written even when
-    /// the comparison found no problem.
-    pub fn diff_all_pages<S: AsRef<Path>, T: AsRef<Path>>(
-        left: S,
-        right: T,
-        mask_images: bool,
-    ) -> Result<PageDiffs> {
-        Self::diff_pages(left, right, mask_images, true)
-    }
-
-    fn diff_pages<S: AsRef<Path>, T: AsRef<Path>>(
-        left: S,
-        right: T,
-        mask_images: bool,
-        keep_identical: bool,
-    ) -> Result<PageDiffs> {
         let left_document =
             Self::load_document(left.as_ref()).context("Failed to handle left images")?;
         let right_document =
@@ -201,7 +181,7 @@ impl PixelPerfect {
         let (left_pages, right_pages) = (left_document.pages(), right_document.pages());
 
         // Pages are rendered and compared one at a time, so pages without differences
-        // do not have to be held in memory unless they are kept.
+        // do not have to be held in memory.
         let left_pages = Self::rendered_pages(left_pages, left.as_ref(), mask_images);
         let right_pages = Self::rendered_pages(right_pages, right.as_ref(), mask_images);
 
@@ -216,16 +196,15 @@ impl PixelPerfect {
             .zip_longest(right_pages)
             .enumerate()
             .filter_map(|(i, v)| {
-                let (left, right, identical) = match v {
+                let (left, right) = match v {
                     itertools::EitherOrBoth::Both(l, r) => {
-                        let identical = pages_equal(&l, &r, tolerance);
-                        if identical && !keep_identical {
+                        if pages_equal(&l, &r, tolerance) {
                             return None;
                         }
-                        (Some(l), Some(r), identical)
+                        (Some(l), Some(r))
                     }
-                    itertools::EitherOrBoth::Left(l) => (Some(l), None, false),
-                    itertools::EitherOrBoth::Right(r) => (None, Some(r), false),
+                    itertools::EitherOrBoth::Left(l) => (Some(l), None),
+                    itertools::EitherOrBoth::Right(r) => (None, Some(r)),
                 };
                 Some((
                     i,
@@ -233,7 +212,6 @@ impl PixelPerfect {
                         left,
                         right,
                         tolerance,
-                        identical,
                     },
                 ))
             })

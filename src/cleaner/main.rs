@@ -1,7 +1,7 @@
 use alc_ng::{
-    cleaner::{config::CleanerConfig, file_renames::FileRenames, submission::Submission},
+    cleaner::{config::CleanerConfig, submission::Submission},
     exif_tool,
-    helper::{parse_hex_color, project_walker},
+    helper::parse_hex_color,
 };
 
 use clap::{ArgAction, Parser, ValueHint};
@@ -163,35 +163,13 @@ pub fn ensure_requirements() {
     }
 }
 
-/// Counts the files in `root` whose names would be renamed by
-/// [`FileRenames`] (i.e. paths that contain spaces).
-///
-/// The scan skips what git would ignore and hidden files (ripgrep-style),
-/// unless `no_ignore` is set: skipped files never enter the cleaned project,
-/// so they cannot be renamed either.
-fn count_renamable_files(root: &std::path::Path, no_ignore: bool) -> usize {
-    let relative_paths: Vec<PathBuf> = project_walker(root, no_ignore)
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_file())
-        })
-        .filter_map(|entry| entry.path().strip_prefix(root).ok().map(PathBuf::from))
-        .collect();
-
-    FileRenames::new(relative_paths.iter().map(PathBuf::as_path))
-        .iter()
-        .count()
-}
-
 /// Suggests enabling [`Config::rename_files`] when a tar archive is created
 /// and the project contains files that would be renamed.
 ///
 /// The prompt is skipped when renaming is already enabled, when `--force` is
 /// set, or when no TTY is attached (CI, piped input).
-fn suggest_rename_files(config: &mut Config) -> anyhow::Result<()> {
-    if config.tar.is_none() || config.rename_files || config.force {
+fn suggest_rename_files(submission: &mut Submission) -> anyhow::Result<()> {
+    if CONFIG.tar.is_none() || CONFIG.rename_files || CONFIG.force {
         return Ok(());
     }
 
@@ -201,7 +179,8 @@ fn suggest_rename_files(config: &mut Config) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let renamable = count_renamable_files(&config.input_path, config.no_ignore);
+    submission.scan()?;
+    let renamable = submission.renamable_file_count();
     if renamable == 0 {
         return Ok(());
     }
@@ -216,7 +195,7 @@ fn suggest_rename_files(config: &mut Config) -> anyhow::Result<()> {
         .interact()?;
 
     if rename {
-        config.rename_files = true;
+        submission.enable_renaming();
         info!("Enabling file renaming.");
     }
 
@@ -242,18 +221,13 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
         .filter_level(log_level)
         .init();
 
-    // Local mutable copy of the configuration so interactive suggestions can adjust it.
-    let mut config = (*CONFIG).clone();
-
-    config.debug_print();
+    CONFIG.debug_print();
 
     ensure_requirements();
 
-    if !config.input_path.exists() {
-        anyhow::bail!("Input path {:?} does not exist", config.input_path);
+    if !CONFIG.input_path.exists() {
+        anyhow::bail!("Input path {:?} does not exist", CONFIG.input_path);
     }
-
-    suggest_rename_files(&mut config)?;
 
     if let Some(main_files) = CONFIG.main_files.as_ref() {
         if main_files.is_empty() {
@@ -298,12 +272,13 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
     }
 
     let mut submission = Submission::new(
-        Arc::new(config.to_cleaner_config()),
-        &config.input_path,
-        &config.target_path,
-        &config.latex_cmd,
-        &config.latex_args,
+        Arc::new(CONFIG.to_cleaner_config()),
+        &CONFIG.input_path,
+        &CONFIG.target_path,
+        &CONFIG.latex_cmd,
+        &CONFIG.latex_args,
     )?;
+    suggest_rename_files(&mut submission)?;
     submission.run()?;
 
     if CONFIG.compare {
@@ -337,9 +312,7 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
         let mut same = true;
         let mut has_fail = false;
 
-        // Keep pages without differences so an image of them is written as well, which
-        // helps debugging the comparison.
-        let comparison = submission.compare_all_pages()?;
+        let comparison = submission.compare()?;
 
         for (f, res) in comparison.into_iter() {
             let res = match res {
@@ -354,26 +327,17 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
                 continue;
             }
 
-            let differing_pages: Vec<usize> = res
-                .iter()
-                .filter(|(_, diff)| !diff.identical)
-                .map(|(page, _)| *page)
-                .sorted()
-                .collect();
+            same = false;
 
-            if !differing_pages.is_empty() {
-                same = false;
-
-                info!(
-                    "File {} has differing pages: {}",
-                    f,
-                    differing_pages
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
+            info!(
+                "File {} has differing pages: {}",
+                f,
+                res.keys()
+                    .sorted()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
             let pages: Vec<_> = res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)).collect();
@@ -408,14 +372,9 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
             saved?;
 
             for ((page, diff), path) in pages.into_iter().zip(paths) {
-                let content = match (&diff.left, &diff.right, diff.identical) {
-                    (Some(_), Some(_), true) => {
-                        "image of cleaned version (identical to the original)"
-                    }
-                    (Some(_), Some(_), false) => "image diff",
-                    (Some(_), None, _) => {
-                        "image of original version (cleaned did not have this page)"
-                    }
+                let content = match (&diff.left, &diff.right) {
+                    (Some(_), Some(_)) => "image diff",
+                    (Some(_), None) => "image of original version (cleaned did not have this page)",
                     _ => "image of cleaned version (original did not have this page)",
                 };
                 let excluded = match diff.excluded_count() {
@@ -449,43 +408,4 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
     submission.stats().pretty_print(CONFIG.verbose != 0);
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::count_renamable_files;
-    use temp_dir::TempDir;
-
-    #[test]
-    fn counts_files_that_would_be_renamed() {
-        let dir = TempDir::with_prefix("alc-ng-test-").unwrap();
-        for file in ["main.tex", "a b.tex", "sub dir/c.tex", "x y.png", "x_y.png"] {
-            let path = dir.path().join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"").unwrap();
-        }
-        std::fs::create_dir(dir.path().join("empty dir")).unwrap();
-
-        // `a b.tex` and `sub dir/c.tex`: `x y.png` is not renamed as `x_y.png` exists, and
-        // directories do not count on their own. Files count whether the build uses them or not.
-        assert_eq!(count_renamable_files(dir.path(), false), 2);
-    }
-
-    /// Ignored and hidden files never enter the cleaned project, so they are
-    /// not counted; `no_ignore` scans them and counts them again.
-    #[test]
-    fn ignored_and_hidden_files_are_not_counted() {
-        let dir = TempDir::with_prefix("alc-ng-test-").unwrap();
-        for file in ["main.tex", "a b.tex", "ignored/x y.tex", ".hid/y z.tex"] {
-            let path = dir.path().join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"").unwrap();
-        }
-        std::fs::write(dir.path().join(".gitignore"), b"ignored/\n").unwrap();
-
-        // Only `a b.tex`: `ignored/` is gitignored and `.hid` is hidden.
-        assert_eq!(count_renamable_files(dir.path(), false), 1);
-        // With `no_ignore`, `ignored/x y.tex` and `.hid/y z.tex` are scanned too.
-        assert_eq!(count_renamable_files(dir.path(), true), 3);
-    }
 }
