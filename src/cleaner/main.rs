@@ -376,12 +376,38 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
             }
 
             let color = parse_hex_color(&CONFIG.diff_color)?;
-            for (page, diff) in res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)) {
-                let path = CONFIG.target_path.join(format!("{}_{}.jpg", f, page));
+            let pages: Vec<_> = res.into_iter().sorted_by(|l, r| l.0.cmp(&r.0)).collect();
 
-                diff.visualize(color)
-                    .save_with_format(&path, image::ImageFormat::Jpeg)?;
+            // Drawing and encoding the images does not involve pdfium, so it can run on
+            // all cores.
+            let paths = pages
+                .iter()
+                .map(|(page, _)| CONFIG.target_path.join(format!("{}_{}.jpg", f, page)))
+                .collect::<Vec<_>>();
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let saved: anyhow::Result<()> = std::thread::scope(|scope| {
+                let handles = (0..workers.min(pages.len()))
+                    .map(|_| {
+                        scope.spawn(|| -> anyhow::Result<()> {
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((_, diff)) = pages.get(i) else {
+                                    return Ok(());
+                                };
+                                diff.visualize(color)
+                                    .save_with_format(&paths[i], image::ImageFormat::Jpeg)?;
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .try_for_each(|h| h.join().expect("image worker panicked"))
+            });
+            saved?;
 
+            for ((page, diff), path) in pages.into_iter().zip(paths) {
                 let content = match (&diff.left, &diff.right, diff.identical) {
                     (Some(_), Some(_), true) => {
                         "image of cleaned version (identical to the original)"
