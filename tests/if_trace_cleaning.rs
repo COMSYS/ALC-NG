@@ -22,7 +22,6 @@ mod tests {
             tree.root_node(),
             "test.tex",
             Arc::new(CleanerConfig::default()),
-            None,
             Arc::new(CommentCommands::default()),
             if_state,
         )?;

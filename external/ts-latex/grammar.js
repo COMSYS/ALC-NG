@@ -377,10 +377,15 @@ module.exports = grammar({
     curly_group_label_list: $ =>
       seq('{', sepBy(field('label', $.label), ','), '}'),
 
-    curly_group_path: $ => seq('{', field('path', $.path), '}'),
+    curly_group_path: $ =>
+      seq('{', field('path', choice($.path, $.quoted_path)), '}'),
 
     curly_group_path_list: $ =>
-      seq('{', sepBy(field('path', $.path), ','), '}'),
+      seq(
+        '{',
+        sepBy(field('path', choice($.path, $.quoted_path)), ','),
+        '}',
+      ),
 
     curly_group_uri: $ => seq('{', field('uri', $.uri), '}'),
 
@@ -454,6 +459,10 @@ module.exports = grammar({
 
     path: $ => /[^\*\"\[\]:;,\|\{\}<>]+/,
 
+    // A path with quoted parts, e.g. `"my plot.png"` or `"my plot".png`
+    quoted_path: $ =>
+      /[^\*\"\[\]:;,\|\{\}<>]*(\"[^\"\{\}]*\"[^\*\"\[\]:;,\|\{\}<>]*)+/,
+
     uri: $ => /[^\[\]\{\}]+/,
 
     label: $ => choice(/[^\\\{\}%\#]+/, $.placeholder),
@@ -466,6 +475,7 @@ module.exports = grammar({
       choice(
         seq('{', repeat($._glob_pattern_fragment), '}'),
         /[^\"\[\]:;\|\{\}<>]+/,
+        /\"[^\"\{\}]*\"/,
       ),
 
     operator: $ => choice('+', '-', '*', '/', '<', '>', '!', '|', ':', "'"),

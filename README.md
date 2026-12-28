@@ -149,7 +149,7 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 | `--no-zzrm` | | `false` | Ignore an existing `00readme` file |
 | `--no-ignore` | | `false` | Scan every file and directory. By default, files that git would ignore (`.gitignore` rules) and hidden files such as `.git` are skipped, ripgrep-style |
 | `--tar` | | | Write a `.tar.gz` archive (use `-` to pipe to stdout). In an interactive terminal, suggests enabling `--rename-files` if any file name contains spaces |
-| `--rename-files` | | `false` | Replace spaces in file names with underscores (as arXiv does on upload) and update references to the renamed files |
+| `--rename-files` | | `false` | Replace spaces in file names with underscores (as arXiv does on upload) and update references to the renamed files, including names passed to custom commands. Combine with `--compare` to list renamed files whose references could not be updated |
 | `--skip-watermark` | | `false` | Do not add a watermark to cleaned files |
 | `--diff-color` | | `ff0000` | Provide a color for pixel that have changed during the pixel-perfect compare. |
 

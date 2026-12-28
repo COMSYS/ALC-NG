@@ -2,7 +2,7 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use crate::common::{test_output_dir, write_project};
+    use crate::common::{png, test_output_dir, write_project};
 
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -104,5 +104,52 @@ Hello World!
         assert!(!target.join("main_paper.tex").exists());
 
         std::fs::remove_file(&tar).unwrap();
+    }
+    /// References that cannot be resolved are reported by `--compare`, which compiles the
+    /// cleaned project anyway. Without it, the project is not compiled a second time.
+    #[test]
+    fn compare_lists_renamed_files_that_are_not_loaded() {
+        let image = png([200, 30, 30]);
+        let project = write_project(&[
+            (
+                "main.tex",
+                br"\documentclass{article}
+\usepackage{graphicx}
+\def\fig#1;{\includegraphics[width=1cm]{#1}}
+\begin{document}
+\fig figs/my plot;
+\includegraphics[width=1cm]{figs/other plot}
+\end{document}
+",
+            ),
+            ("figs/my plot.png", &image),
+            ("figs/other plot.png", &image),
+        ]);
+        let target = test_output_dir().join("cli_broken_rename_cleaned");
+        let warning = "main.tex does not load the following renamed files anymore";
+
+        let output = run_cli(
+            project.path(),
+            &target,
+            &["--skip-watermark", "--rename-files", "--compare"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(warning), "{stderr}");
+        assert!(
+            stderr.contains(" - figs/my plot.png (now figs/my_plot.png)"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(" - figs/other plot.png"), "{stderr}");
+
+        let output = run_cli(
+            project.path(),
+            &target,
+            &["--skip-watermark", "--rename-files"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains(warning), "{stderr}");
+        assert_eq!(stderr.matches("Compiling main file").count(), 1, "{stderr}");
     }
 }

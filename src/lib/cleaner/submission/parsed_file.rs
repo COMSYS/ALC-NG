@@ -88,7 +88,7 @@ pub const PRIMITIVE_CONDITIONALS: [&[u8]; 22] = [
 
 /// Grammar names that are preserved as‑is during stripping.
 /// These tokens are simply copied to the output without modification.
-pub const GRAMMAR_PRESERVE: [&str; 33] = [
+pub const GRAMMAR_PRESERVE: [&str; 36] = [
     "$",
     "$$",
     "(",
@@ -101,6 +101,7 @@ pub const GRAMMAR_PRESERVE: [&str; 33] = [
     "argc",
     "command_name",
     "delimiter",
+    "glob_pattern",
     "hyperlink",
     "label",
     "minted_environment",
@@ -108,7 +109,9 @@ pub const GRAMMAR_PRESERVE: [&str; 33] = [
     "old_command_definition",
     "operator",
     "parameter_delimiter",
+    "path",
     "placeholder",
+    "quoted_path",
     "source_code",
     "subscript",
     "superscript",
@@ -390,23 +393,11 @@ impl OtherFile {
         Ok(())
     }
 
-    /// Copies the file to the target path. Uncleaned class and package files
-    /// only get their references to renamed files rewritten.
-    pub fn copy_to(&self, target: impl AsRef<Path>, file_renames: &FileRenames) -> Result<()> {
-        let is_class_file = self
-            .source_file
+    /// Returns `true` for class and package files, which may reference other files.
+    pub fn is_class_file(&self) -> bool {
+        self.source_file
             .extension()
-            .is_some_and(|ext| CLASS_EXTENSIONS.contains(&ext.to_string_lossy().as_ref()));
-
-        if is_class_file {
-            file_renames.copy_with_rewritten_references(
-                self.source_file.full(),
-                target.as_ref(),
-                &self.source_file.relative().to_string_lossy(),
-            )
-        } else {
-            self.copy_raw_to(target)
-        }
+            .is_some_and(|ext| CLASS_EXTENSIONS.contains(&ext.to_string_lossy().as_ref()))
     }
 }
 
@@ -415,24 +406,29 @@ impl LatexLikeFile {
     /// Copies a cleaned version of the LaTeX file to the target path.
     /// This method strips comments, unused commands and processes custom
     /// conditional blocks before writing the cleaned content.
+    /// `rewritten` replaces the original content, see [`ParsedFile::copy_cleaned_to`].
     pub fn copy_cleaned_to(
         &self,
         target: impl AsRef<Path>,
         deletion_stats: &mut DeletionStats,
-        file_renames: &FileRenames,
+        rewritten: Option<&[u8]>,
         comment_commands: &Arc<CommentCommands>,
         if_state: Option<FileIfState>,
     ) -> Result<()> {
         use std::fs::File;
 
         let filename = self.cleaning_name();
+        let tree = match rewritten {
+            Some(content) => &parse(content)
+                .with_context(|| format!("Could not parse rewritten file {filename}"))?,
+            None => &self.tree,
+        };
 
         let (stripped, stats) = ContentStripper::clean_with_comment_commands(
-            &self.original_content,
-            self.tree.root_node(),
+            rewritten.unwrap_or(&self.original_content),
+            tree.root_node(),
             &filename,
             self.cleaner_config.clone(),
-            Some(file_renames),
             comment_commands.clone(),
             if_state,
         )?;
@@ -504,21 +500,6 @@ impl LatexLikeFile {
                 }
             }
         }
-    }
-
-    /// Copies the raw (unmodified) LaTeX file to the target path.
-    /// Only references to renamed files are rewritten.
-    pub fn copy_raw_to(&self, target: impl AsRef<Path>, file_renames: &FileRenames) -> Result<()> {
-        use std::fs::write;
-
-        let filename = self.source_file.relative().to_string_lossy();
-        let content = file_renames
-            .rewrite_references(&self.original_content, self.tree.root_node(), &filename)
-            .unwrap_or_else(|| self.original_content.clone());
-
-        write(target.as_ref(), content)?;
-
-        Ok(())
     }
 }
 
@@ -660,25 +641,34 @@ impl ParsedFile {
     }
 
     /// Copies the raw (unmodified) file to the target path.
-    /// Only references to renamed files are rewritten in LaTeX sources.
-    pub fn copy_raw_to(&self, target: impl AsRef<Path>, file_renames: &FileRenames) -> Result<()> {
+    /// `rewritten` replaces the original content if references to renamed files changed.
+    pub fn copy_raw_to(&self, target: impl AsRef<Path>, rewritten: Option<&[u8]>) -> Result<()> {
+        if let Some(content) = rewritten {
+            std::fs::write(target.as_ref(), content)?;
+            return Ok(());
+        }
+
         match &self {
             ParsedFile::LatexLike(latex_like_file) => {
-                latex_like_file.copy_raw_to(target, file_renames)
+                std::fs::write(target.as_ref(), &latex_like_file.original_content)?;
+                Ok(())
             }
             ParsedFile::Bib(source_file) => source_file.copy_raw_to(target),
             ParsedFile::Image(sf) => sf.copy_raw_to(target),
-            ParsedFile::Other(other_file) => other_file.copy_to(target, file_renames),
+            ParsedFile::Other(other_file) => other_file.copy_raw_to(target),
         }
     }
 
     /// Copies a cleaned version of the file to the target path.
     /// The behavior depends on the file type and configuration.
+    ///
+    /// `rewritten` replaces the original content if references to renamed files changed. It
+    /// must have the same lines and length, as the other arguments refer to positions.
     pub fn copy_cleaned_to(
         &self,
         target: impl AsRef<Path>,
         deletion_stats: &mut DeletionStats,
-        file_renames: &FileRenames,
+        rewritten: Option<&[u8]>,
         comment_commands: &Arc<CommentCommands>,
         if_trace: &IfTrace,
     ) -> Result<()> {
@@ -686,7 +676,7 @@ impl ParsedFile {
             ParsedFile::LatexLike(latex_like_file) => latex_like_file.copy_cleaned_to(
                 target,
                 deletion_stats,
-                file_renames,
+                rewritten,
                 comment_commands,
                 if_trace.state(latex_like_file.source_file.full()),
             ),
@@ -704,7 +694,7 @@ impl ParsedFile {
                     sf.copy_raw_to(target)
                 }
             }
-            ParsedFile::Other(other_file) => other_file.copy_to(target, file_renames),
+            ParsedFile::Other(_) => self.copy_raw_to(target, rewritten),
         }
     }
 
@@ -909,8 +899,6 @@ pub struct ContentStripper<'a> {
     last_byte_of_document_block: Option<usize>,
     deletion_stats: DeletionStats,
     directives: FileDirectives,
-    /// Renamed project files whose references should be rewritten.
-    file_renames: Option<&'a FileRenames>,
     /// Byte ranges where `%` may not start a comment, see [`other_percent_catcode`].
     other_percent_catcode: Vec<Range<usize>>,
 }
@@ -940,8 +928,18 @@ impl<'a> ContentStripper<'a> {
         root: Node<'a>,
         filename: &'a str,
         cleaner_config: Arc<CleanerConfig>,
-        file_renames: Option<&'a FileRenames>,
+        file_renames: Option<&FileRenames>,
     ) -> Result<(Option<Vec<u8>>, DeletionStats)> {
+        // Rewriting keeps all positions, but the tree has to match the content
+        let rewritten =
+            file_renames.and_then(|renames| renames.rewrite_references(content, root, filename));
+        let tree = match &rewritten {
+            Some(content) => Some(parse(content).context("Could not parse rewritten file")?),
+            None => None,
+        };
+        let content = rewritten.as_deref().unwrap_or(content);
+        let root = tree.as_ref().map_or(root, |tree| tree.root_node());
+
         let comment_commands = CommentCommands::analyze(
             &[AnalyzedFile {
                 content,
@@ -952,12 +950,11 @@ impl<'a> ContentStripper<'a> {
             cleaner_config.clone(),
         );
 
-        Self::clean_with_comment_commands(
+        ContentStripper::clean_with_comment_commands(
             content,
             root,
             filename,
             cleaner_config,
-            file_renames,
             comment_commands,
             None,
         )
@@ -971,7 +968,6 @@ impl<'a> ContentStripper<'a> {
         root: Node<'a>,
         filename: &'a str,
         cleaner_config: Arc<CleanerConfig>,
-        file_renames: Option<&'a FileRenames>,
         comment_commands: Arc<CommentCommands>,
         if_state: Option<FileIfState>,
     ) -> Result<(Option<Vec<u8>>, DeletionStats)> {
@@ -979,7 +975,6 @@ impl<'a> ContentStripper<'a> {
         trace!("Content size: {} bytes", content.len());
 
         let mut stripper = Self::new(content, filename, cleaner_config);
-        stripper.file_renames = file_renames;
         stripper.comment_commands = comment_commands;
         stripper.directives = stripper.parse_directives(root);
         stripper.set_if_state(if_state);
@@ -992,13 +987,9 @@ impl<'a> ContentStripper<'a> {
             );
         }
 
-        // The file opts out of cleaning entirely; keep it byte-for-byte,
-        // except for references to renamed files that would break otherwise.
+        // The file opts out of cleaning entirely; keep it byte-for-byte
         if stripper.directives.keep_all {
-            let content = file_renames
-                .and_then(|renames| renames.rewrite_references(content, root, filename))
-                .unwrap_or_else(|| content.to_vec());
-            return Ok((Some(content), stripper.deletion_stats));
+            return Ok((Some(content.to_vec()), stripper.deletion_stats));
         }
 
         stripper.check_grammar_errors(root)?;
@@ -1062,7 +1053,6 @@ impl<'a> ContentStripper<'a> {
             last_byte_of_document_block: None,
             deletion_stats: Default::default(),
             directives: FileDirectives::default(),
-            file_renames: None,
             other_percent_catcode: other_percent_catcode(content),
         }
     }
@@ -1095,10 +1085,11 @@ impl<'a> ContentStripper<'a> {
             // The error was reported before cleaning, see [`ContentStripper::check_grammar_errors`].
             "ERROR" => {
                 // Whole document has a large parsing error
-                // If first node is ERROR, treat it as source file
+                // If the root is ERROR, treat it as source file. An error at the start of the
+                // file is not enough: the remaining nodes would be added a second time.
                 // We will usually find another (more specific) ERROR node down in the tree
                 // This allows cleaning even if a nested error exists
-                if node.start_byte() == 0 {
+                if node.parent().is_none() {
                     return self.handle_source_file(node, previous_node, whitespaces);
                 }
 
@@ -1210,24 +1201,6 @@ impl<'a> ContentStripper<'a> {
             }
             "old_command_definition" => {
                 self.handle_old_command_definition(node, previous_node, whitespaces)
-            }
-            "path" | "glob_pattern" => {
-                // Point references to renamed files to their new name
-                match self
-                    .file_renames
-                    .and_then(|renames| renames.rewrite_reference(node_content))
-                {
-                    Some(rewritten) => {
-                        trace!(
-                            "Rewriting file reference {:?} to {:?}",
-                            String::from_utf8_lossy(node_content),
-                            String::from_utf8_lossy(&rewritten)
-                        );
-                        whitespaces.extend_from_slice(&rewritten);
-                    }
-                    None => whitespaces.extend_from_slice(node_content),
-                }
-                Ok(Kept(whitespaces))
             }
             "package_include" => {
                 // We want to remove the import of the comment package if present
@@ -3070,12 +3043,12 @@ fn needs_comment_package(node: Node, content: &[u8]) -> bool {
         let start = search + offset;
         search = start + begin.len();
 
-        // Content in an error node is copied as it is, unless the error starts the file
+        // Content in an error node may be copied as it is, unless the error is the whole file
         let mut current = root.descendant_for_byte_range(start, start + 1);
         let mut removed = false;
         while let Some(n) = current {
             match n.kind() {
-                "ERROR" if n.start_byte() > 0 => return true,
+                "ERROR" if n.parent().is_some() => return true,
                 "comment_environment" | "line_comment" => removed = true,
                 _ => (),
             }

@@ -17,6 +17,7 @@ use crate::{
     arxiv::{FileUsage, ZeroZeroReadMe},
     cleaner::{
         config::CleanerConfig,
+        file_references::{ReferencingFile, rewrite_references},
         file_renames::FileRenames,
         submission::{
             comment_commands::CommentCommands,
@@ -28,6 +29,7 @@ use crate::{
     compare::{PageDiffs, PixelPerfect},
     exif_tool,
     helper::{SourceFile, find_mains, find_referenced_bsts, project_walker},
+    parsing::parse,
     progress::CompilationSpinner,
 };
 
@@ -903,6 +905,76 @@ impl Submission {
         }
     }
 
+    /// Rewrites the references to renamed files in all files of the cleaned project.
+    /// Returns the new content of the files that change.
+    fn rewrite_file_references(
+        &self,
+        copy_modes: &[(&ParsedFile, CopyMode)],
+    ) -> HashMap<SourceFile, Vec<u8>> {
+        if self.file_renames.is_empty() {
+            return HashMap::new();
+        }
+
+        // Class and package files are not parsed yet, unless they are cleaned
+        let class_files: Vec<_> = copy_modes
+            .iter()
+            .filter(|(_, mode)| !matches!(mode, CopyMode::Ignored | CopyMode::Unused))
+            .filter_map(|(parsed, _)| match parsed {
+                ParsedFile::Other(file) if file.is_class_file() => Some(&file.source_file),
+                _ => None,
+            })
+            .filter_map(|source_file| {
+                let parsed = std::fs::read(source_file.full())
+                    .ok()
+                    .and_then(|content| parse(&content).map(|tree| (source_file, content, tree)));
+                if parsed.is_none() {
+                    warn!(
+                        "Could not update references to renamed files in {}",
+                        source_file.relative().display()
+                    );
+                }
+                parsed
+            })
+            .collect();
+
+        let (source_files, contents): (Vec<_>, Vec<_>) = copy_modes
+            .iter()
+            .filter(|(_, mode)| !matches!(mode, CopyMode::Ignored | CopyMode::Unused))
+            .filter_map(|(parsed, _)| match parsed {
+                ParsedFile::LatexLike(file) => Some((
+                    &file.source_file,
+                    (file.original_content.as_slice(), &file.tree),
+                )),
+                _ => None,
+            })
+            .chain(
+                class_files
+                    .iter()
+                    .map(|(source_file, content, tree)| (*source_file, (content.as_slice(), tree))),
+            )
+            .unzip();
+
+        let filenames: Vec<_> = source_files
+            .iter()
+            .map(|file| file.relative().display().to_string())
+            .collect();
+        let files: Vec<_> = contents
+            .iter()
+            .zip(&filenames)
+            .map(|((content, tree), filename)| ReferencingFile {
+                content,
+                root: tree.root_node(),
+                filename,
+            })
+            .collect();
+
+        source_files
+            .iter()
+            .zip(rewrite_references(&files, &self.file_renames))
+            .filter_map(|(file, rewritten)| Some(((*file).clone(), rewritten?)))
+            .collect()
+    }
+
     /// Copies only the files that were actually used during the build into the cleaned output directory.
     ///
     /// Unused files are omitted. Additionally, all `.bbl` files produced by BibTeX are preserved.
@@ -960,7 +1032,11 @@ impl Submission {
         let comment_commands =
             CommentCommands::analyze(&analyzed_files, self.cleaner_config.clone());
 
+        let rewritten_files = self.rewrite_file_references(&copy_modes);
+
         for (parsed, mode) in copy_modes {
+            let rewritten = rewritten_files.get(parsed.source_file()).map(Vec::as_slice);
+
             match mode {
                 CopyMode::Raw | CopyMode::Ancillary | CopyMode::Cleaned => {
                     if mode == CopyMode::Ancillary {
@@ -981,12 +1057,12 @@ impl Submission {
                         parsed.copy_cleaned_to(
                             &target,
                             &mut self.deletion_stats,
-                            &self.file_renames,
+                            rewritten,
                             &comment_commands,
                             &self.if_trace,
                         )?;
                     } else {
-                        parsed.copy_raw_to(&target, &self.file_renames)?;
+                        parsed.copy_raw_to(&target, rewritten)?;
                     }
                 }
                 CopyMode::Ignored => {
@@ -1250,6 +1326,8 @@ impl Submission {
         compile_results
             .into_iter()
             .map(|(f, success)| {
+                self.warn_about_broken_renames(&f, compile_folder.path());
+
                 if !success {
                     warn!(
                         "Failed to compile cleaned main file: {}",
@@ -1276,6 +1354,50 @@ impl Submission {
                 Ok((f.relative().display().to_string(), Some(r)))
             })
             .collect()
+    }
+
+    /// Warns about renamed files that the main file loaded before cleaning, but not anymore,
+    /// as a reference to them was not updated. Uses the recorder files of [`Self::compare`].
+    fn warn_about_broken_renames(&self, main: &SourceFile, compile_folder: &Path) {
+        use crate::helper::parse_fls;
+
+        if self.file_renames.is_empty() {
+            return;
+        }
+
+        let original_fls = main.full().with_extension("fls");
+        let cleaned_fls = compile_folder
+            .join(self.file_renames.target(main.relative()))
+            .with_extension("fls");
+        let (Ok((original, _)), Ok((cleaned, _))) = (
+            parse_fls(original_fls, self.cache_path.path()),
+            parse_fls(cleaned_fls, compile_folder),
+        ) else {
+            return;
+        };
+
+        let loaded: HashSet<_> = cleaned.iter().map(|file| file.relative()).collect();
+        let mut missing: Vec<_> = self
+            .file_renames
+            .iter()
+            .filter(|(file, renamed)| {
+                original.iter().any(|input| input.relative() == *file) && !loaded.contains(renamed)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        missing.sort();
+
+        warn!(
+            "{} does not load the following renamed files anymore, as references to them could not be updated:\n{}\nUpdate the references in the cleaned project, or remove the spaces from the file names in the original project and clean it again.",
+            main.relative().display(),
+            missing
+                .iter()
+                .map(|(file, renamed)| format!(" - {} (now {})", file.display(), renamed.display()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     /// Executes the full cleaning pipeline.

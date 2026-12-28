@@ -1614,8 +1614,17 @@
           "type": "FIELD",
           "name": "path",
           "content": {
-            "type": "SYMBOL",
-            "name": "path"
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "SYMBOL",
+                "name": "path"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "quoted_path"
+              }
+            ]
           }
         },
         {
@@ -1641,8 +1650,17 @@
                   "type": "FIELD",
                   "name": "path",
                   "content": {
-                    "type": "SYMBOL",
-                    "name": "path"
+                    "type": "CHOICE",
+                    "members": [
+                      {
+                        "type": "SYMBOL",
+                        "name": "path"
+                      },
+                      {
+                        "type": "SYMBOL",
+                        "name": "quoted_path"
+                      }
+                    ]
                   }
                 },
                 {
@@ -1658,8 +1676,17 @@
                         "type": "FIELD",
                         "name": "path",
                         "content": {
-                          "type": "SYMBOL",
-                          "name": "path"
+                          "type": "CHOICE",
+                          "members": [
+                            {
+                              "type": "SYMBOL",
+                              "name": "path"
+                            },
+                            {
+                              "type": "SYMBOL",
+                              "name": "quoted_path"
+                            }
+                          ]
                         }
                       }
                     ]
@@ -2216,6 +2243,10 @@
       "type": "PATTERN",
       "value": "[^\\*\\\"\\[\\]:;,\\|\\{\\}<>]+"
     },
+    "quoted_path": {
+      "type": "PATTERN",
+      "value": "[^\\*\\\"\\[\\]:;,\\|\\{\\}<>]*(\\\"[^\\\"\\{\\}]*\\\"[^\\*\\\"\\[\\]:;,\\|\\{\\}<>]*)+"
+    },
     "uri": {
       "type": "PATTERN",
       "value": "[^\\[\\]\\{\\}]+"
@@ -2270,6 +2301,10 @@
         {
           "type": "PATTERN",
           "value": "[^\\\"\\[\\]:;\\|\\{\\}<>]+"
+        },
+        {
+          "type": "PATTERN",
+          "value": "\\\"[^\\\"\\{\\}]*\\\""
         }
       ]
     },
