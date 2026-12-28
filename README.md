@@ -54,7 +54,7 @@ alc-ng ./my-latex-project --tar submission.tar.gz
 
 **Runtime** (to run `alc-ng`):
 - A working **local TeX distribution** (e.g. TeX Live, MacTeX). ALC-NG invokes a LaTeX compiler (`latexmk` by default) to determine which files are actually used, and, when `--compare` is enabled, to recompile the cleaned output for validation.
-- Optional: [`exiftool`](https://exiftool.org/) if you want to strip image and PDF metadata via `--strip-exif`.
+- Optional: [`exiftool`](https://exiftool.org/) if you want to strip image metadata via `--strip-exif`.
 
 ### Prebuild binaries
 
@@ -118,7 +118,7 @@ alc-ng ./my-latex-project -c
 alc-ng ./my-latex-project -v
 
 # Strip image metadata and downscale images
-alc-ng ./my-latex-project --strip-exif --resize-images --im-size 1024
+alc-ng ./my-latex-project --strip-exif --resize-images --target-dpi 300
 
 # Produce a ready-to-upload arXiv archive
 alc-ng ./my-latex-project --tar submission.tar.gz
@@ -143,9 +143,9 @@ alc-ng ./my-latex-project --keep-bib --clean-classes --latex-cmd pdflatex -f
 | `--latex-args` | | | Extra arguments passed to the LaTeX compiler |
 | `--exiftool-cmd` | | `exiftool` | exiftool binary to use |
 | `--exiftool-args` | | | Extra arguments passed to exiftool |
-| `--strip-exif` | | `false` | Strip EXIF metadata from images and PDFs |
-| `--resize-images` | | `false` | Downscale images to reduce file size |
-| `--im-size` | | `512` | Target image size in pixels (longest side) when resizing |
+| `--strip-exif` | | `false` | Strip metadata from images. Not reliable for PDF files (see [Limits of `--strip-exif`](#limits-of---strip-exif)) |
+| `--resize-images` | | `false` | Downscale PNG and JPEG images to the resolution they are rendered at in the PDF, as far as possible without changing the layout (see [Resizing Images](#resizing-images)) |
+| `--target-dpi` | | `300` | Resolution (pixels per inch, as rendered) that resized images keep at least |
 | `--no-zzrm` | | `false` | Ignore an existing `00readme` file |
 | `--no-ignore` | | `false` | Scan every file and directory. By default, files that git would ignore (`.gitignore` rules) and hidden files such as `.git` are skipped, ripgrep-style |
 | `--tar` | | | Write a `.tar.gz` archive (use `-` to pipe to stdout). In an interactive terminal, suggests enabling `--rename-files` if any file name contains spaces |
@@ -159,10 +159,20 @@ ALC-NG combines several techniques to sanitize LaTeX projects while preserving t
 
 - **Reliable unused-content analysis.** Compiles the project with a local LaTeX installation to determine which files are actually used, then parses each LaTeX file with [Tree-Sitter](https://tree-sitter.github.io/tree-sitter/) to strip unused parts. Tested on all 2.8M arXiv papers with an 85% success rate (as of December 2025, `alc-ng` 0.1.0).
 - **Ripgrep-style scanning.** The scan skips files and directories that git would ignore (`.gitignore`, `.git/info/exclude`, the global ignore file) as well as hidden files such as `.git`; pass `--no-ignore` to restore the full walk.
-- **Sensitive metadata removal.** Optionally uses exiftool to strip metadata from images and PDFs.
-- **Size optimization.** Resizes images to a configurable size and format; by default keeps only the generated `.bbl` instead of all `.bib` files.
+- **Sensitive metadata removal.** Optionally uses exiftool to strip metadata from images (with [limits](#limits-of---strip-exif), especially for PDF files).
+- **Size optimization.** Downscales images to the resolution they are rendered at, without changing the layout; by default keeps only the generated `.bbl` instead of all `.bib` files.
 - **Validation.** Performs a pixel-perfect comparison between the original and cleaned PDFs to confirm correctness.
 - **arXiv-ready packaging.** Cleaned projects can be emitted directly as `.tar.gz` archives.
+
+### Resizing Images
+
+With `--resize-images`, every PNG and JPEG is reduced to the resolution of its largest placement in the compiled PDF, but not below `--target-dpi` (300 by default). A thumbnail is reduced much further than a full-width figure. Images are never enlarged.
+
+When comparing the PDFs, resized images are compared by the average color of small blocks. With a `--target-dpi` well below 150, images with sharp details such as thin lines can therefore be reported as different, even though the layout is unchanged.
+
+TeX derives the natural size of an image from its pixel count and resolution, and every size it computes for the image depends on it, even with an explicit `width` (graphicx scales in fixed-point arithmetic). A resized image therefore keeps its natural size exactly: pixels and resolution are scaled by the same factor. pdfTeX reads resolutions in whole dpi, so only multiples of 1/gcd(width, height, dpi) are possible; if none reaches the target, the image is left unchanged.
+
+Everything else that affects rendering is kept: ICC profiles and PNG color chunks are copied, transparent images are resampled with premultiplied alpha, and CMYK JPEGs are left unchanged. Images are never rotated according to their EXIF orientation, as no TeX engine applies it. A resized file that would not be smaller is not used. XeTeX reads PNG resolutions more precisely than pdfTeX, so the natural size of a resized PNG can differ there by a fraction of a point.
 
 ## Per-File Directives
 
@@ -306,7 +316,17 @@ int a = 2 \% 1 \# ---"--- (4) special env.: Should remain
 
 ### No metadata cleaning with default settings
 
-Due to the way that removing metadata can affect the rendering of images (e.g. rotation and color), it is disabled by default. The compare feature will likely report differences if the `--strip-exif` flag is used. Please verify manually that the resulting PDF file still looks acceptable to you. Removing metadata is an important part to remove privacy and security sensitive information.
+Due to the way that removing metadata can affect the rendering of images (e.g. color), it is disabled by default. With `--strip-exif`, the metadata is stripped without touching the pixels: the EXIF orientation tag is simply removed, which does not change the rendering, since no TeX engine applies it. Please verify manually that the resulting PDF file still looks acceptable to you. Removing metadata is an important part to remove privacy and security sensitive information.
+
+### Limits of `--strip-exif`
+
+Not all metadata is removed from every format. Please check these files yourself before publishing them:
+
+- **PDF:** exiftool only hides the metadata (e.g. author and title), so it can be recovered from the file. The metadata of images embedded in the PDF, which can include GPS coordinates, is not removed at all. ALC-NG prints a warning that lists the affected files.
+- **EPS:** the comments `%%Creator`, `%%Title`, `%%For` and `%%CreationDate` are blanked, but other text in the file is kept, e.g. program-specific comments.
+- Formats that exiftool cannot write, such as SVG and BMP, are not changed.
+
+If exiftool reports an error for a file, ALC-NG prints it and continues, so that file may still contain metadata.
 
 ### No cleaning of class and style files
 

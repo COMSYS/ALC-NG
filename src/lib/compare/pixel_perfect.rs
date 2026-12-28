@@ -19,7 +19,7 @@ use temp_dir::TempDir;
 
 use crate::compare::{
     comparer::{Comparer, PageDiffs},
-    page_diff::{PageDiff, PixelRect, RenderedPage},
+    page_diff::{PageDiff, PixelRect, RenderedPage, differing_pixels, excluded_mask},
 };
 
 static DY_LIB_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpdfium.gz"));
@@ -78,7 +78,7 @@ static RENDER_CONFIG: LazyLock<PdfRenderConfig> = LazyLock::new(|| {
         .rotate_if_landscape(PdfPageRenderRotation::Degrees90, true)
 });
 
-/// Extra pixels painted around every masked image to cover anti-aliased edges.
+/// Extra pixels added around every masked image to cover anti-aliased edges.
 const IMAGE_MASK_PADDING: i32 = 2;
 
 /// Maximum per-channel difference tolerated when images are masked.
@@ -87,6 +87,8 @@ const IMAGE_MASK_PADDING: i32 = 2;
 /// a few scaled points, even if its width is given explicitly. Everything after the image
 /// is then shifted by a fraction of a pixel, which only changes the anti-aliasing of edges
 /// slightly. Actual layout changes move edges by whole pixels and exceed this tolerance.
+/// Inside image regions the tolerance applies to block averages instead of single pixels,
+/// since resampling changes individual pixels while preserving their local average.
 const MASKED_CHANNEL_TOLERANCE: u8 = 32;
 
 pub struct PixelPerfect {}
@@ -105,8 +107,8 @@ impl PixelPerfect {
 
     /// Renders every page of the PDF. With `mask_images`, the regions of all raster images
     /// on a page (including images nested in form XObjects, e.g. included PDF figures) are
-    /// recorded as excluded, so only the position and size of images are compared, not
-    /// their content (see [`RenderedPage::masked`]).
+    /// recorded, so their content is compared by block averages with a looser tolerance
+    /// instead of per pixel (see [`differing_pixels`]).
     pub fn render_pages<S>(src: S, mask_images: bool) -> Result<Vec<RenderedPage>>
     where
         S: AsRef<Path>,
@@ -139,12 +141,7 @@ impl PixelPerfect {
             {
                 Ok(image) => image,
                 Err(e) => {
-                    warn!(
-                        "Failed to render page {} of {:?}: {}",
-                        index + 1,
-                        src,
-                        e
-                    );
+                    warn!("Failed to render page {} of {:?}: {}", index + 1, src, e);
                     return None;
                 }
             };
@@ -168,11 +165,32 @@ impl PixelPerfect {
     }
 
     /// Compares the rendered pages of both PDFs. With `mask_images`, the content of
-    /// raster images is ignored (see [`PixelPerfect::render_pages`]).
+    /// raster images is compared with a looser block-averaged tolerance
+    /// (see [`PixelPerfect::render_pages`]).
     pub fn diff_with<S: AsRef<Path>, T: AsRef<Path>>(
         left: S,
         right: T,
         mask_images: bool,
+    ) -> Result<PageDiffs> {
+        Self::diff_pages(left, right, mask_images, false)
+    }
+
+    /// Like [`Self::diff_with`], but pages that do not differ are kept as well, marked
+    /// with [`PageDiff::identical`], so e.g. an image of them can be written even when
+    /// the comparison found no problem.
+    pub fn diff_all_pages<S: AsRef<Path>, T: AsRef<Path>>(
+        left: S,
+        right: T,
+        mask_images: bool,
+    ) -> Result<PageDiffs> {
+        Self::diff_pages(left, right, mask_images, true)
+    }
+
+    fn diff_pages<S: AsRef<Path>, T: AsRef<Path>>(
+        left: S,
+        right: T,
+        mask_images: bool,
+        keep_identical: bool,
     ) -> Result<PageDiffs> {
         let left_document =
             Self::load_document(left.as_ref()).context("Failed to handle left images")?;
@@ -181,7 +199,7 @@ impl PixelPerfect {
         let (left_pages, right_pages) = (left_document.pages(), right_document.pages());
 
         // Pages are rendered and compared one at a time, so pages without differences
-        // do not have to be held in memory.
+        // do not have to be held in memory unless they are kept.
         let left_pages = Self::rendered_pages(left_pages, left.as_ref(), mask_images);
         let right_pages = Self::rendered_pages(right_pages, right.as_ref(), mask_images);
 
@@ -196,15 +214,16 @@ impl PixelPerfect {
             .zip_longest(right_pages)
             .enumerate()
             .filter_map(|(i, v)| {
-                let (left, right) = match v {
+                let (left, right, identical) = match v {
                     itertools::EitherOrBoth::Both(l, r) => {
-                        if pages_equal(&l, &r, tolerance) {
+                        let identical = pages_equal(&l, &r, tolerance);
+                        if identical && !keep_identical {
                             return None;
                         }
-                        (Some(l), Some(r))
+                        (Some(l), Some(r), identical)
                     }
-                    itertools::EitherOrBoth::Left(l) => (Some(l), None),
-                    itertools::EitherOrBoth::Right(r) => (None, Some(r)),
+                    itertools::EitherOrBoth::Left(l) => (Some(l), None, false),
+                    itertools::EitherOrBoth::Right(r) => (None, Some(r), false),
                 };
                 Some((
                     i,
@@ -212,6 +231,7 @@ impl PixelPerfect {
                         left,
                         right,
                         tolerance,
+                        identical,
                     },
                 ))
             })
@@ -219,21 +239,25 @@ impl PixelPerfect {
     }
 }
 
-/// Returns `true` if both masked renderings have the same size and no channel of any
-/// pixel differs by more than `tolerance`.
+/// Returns `true` if both pages have the same size and no pixel differs beyond
+/// `tolerance`, comparing excluded (image) regions by block averages instead of
+/// per pixel.
 fn pages_equal(left: &RenderedPage, right: &RenderedPage, tolerance: u8) -> bool {
     if tolerance == 0 && left.excluded.is_empty() && right.excluded.is_empty() {
         return left.image == right.image;
     }
 
-    let (left, right) = (left.masked_view(), right.masked_view());
+    let (left_image, right_image) = (left.image.to_rgba8(), right.image.to_rgba8());
+    if left_image.dimensions() != right_image.dimensions() {
+        return false;
+    }
 
-    left.dimensions() == right.dimensions()
-        && left
-            .as_raw()
-            .iter()
-            .zip(right.as_raw())
-            .all(|(l, r)| l.abs_diff(*r) <= tolerance)
+    let (width, height) = left_image.dimensions();
+    let mask = excluded_mask(width, height, &[left, right]);
+
+    !differing_pixels(&left_image, &right_image, &mask, tolerance)
+        .iter()
+        .any(|d| *d)
 }
 
 /// Returns the regions (in pixels of a `width` x `height` rendering) covered by the image
@@ -322,5 +346,140 @@ impl Comparer for PixelPerfect {
             .iter()
             .zip(right_images.iter())
             .all(|(left_image, right_image)| left_image == right_image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{DynamicImage, Rgba, RgbaImage};
+
+    use super::{PixelRect, RenderedPage, pages_equal};
+
+    fn page<F: Fn(u32, u32) -> [u8; 4]>(
+        width: u32,
+        height: u32,
+        pixel: F,
+        excluded: Vec<PixelRect>,
+    ) -> RenderedPage {
+        RenderedPage {
+            image: DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
+                Rgba(pixel(x, y))
+            })),
+            excluded,
+        }
+    }
+
+    const WHOLE: PixelRect = PixelRect {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+
+    #[test]
+    fn pages_equal_uses_block_average_inside_excluded_region() {
+        // Per-pixel differences of up to 127 are tolerated as long as each
+        // block's average is preserved, as resampling does.
+        let checker = page(
+            16,
+            16,
+            |x, y| {
+                if (x + y) % 2 == 0 {
+                    [0, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                }
+            },
+            vec![WHOLE],
+        );
+        let grey = page(16, 16, |_, _| [128, 128, 128, 255], vec![WHOLE]);
+
+        assert!(pages_equal(&checker, &grey, 32));
+    }
+
+    #[test]
+    fn pages_equal_detects_rearranged_content_inside_excluded_region() {
+        // Left half red / right half green versus top half red / bottom half
+        // green: the same colors, but arranged differently, as when an
+        // orientation is baked into the pixels.
+        let halves = page(
+            16,
+            16,
+            |x, _| {
+                if x < 8 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                }
+            },
+            vec![WHOLE],
+        );
+        let rotated = page(
+            16,
+            16,
+            |_, y| {
+                if y < 8 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                }
+            },
+            vec![WHOLE],
+        );
+
+        assert!(!pages_equal(&halves, &rotated, 32));
+    }
+
+    #[test]
+    fn pages_equal_detects_change_outside_excluded_region() {
+        let left = page(
+            16,
+            16,
+            |_, _| [255, 255, 255, 255],
+            vec![PixelRect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 16,
+            }],
+        );
+        let right = page(
+            16,
+            16,
+            |x, _| {
+                if x >= 8 {
+                    [0, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                }
+            },
+            vec![PixelRect {
+                left: 0,
+                top: 0,
+                right: 8,
+                bottom: 16,
+            }],
+        );
+
+        assert!(!pages_equal(&left, &right, 32));
+    }
+
+    #[test]
+    fn pages_equal_without_excluded_regions_is_exact() {
+        let white = page(8, 8, |_, _| [255, 255, 255, 255], vec![]);
+        let almost = page(
+            8,
+            8,
+            |x, y| {
+                if (x, y) == (0, 0) {
+                    [254, 255, 255, 255]
+                } else {
+                    [255, 255, 255, 255]
+                }
+            },
+            vec![],
+        );
+
+        assert!(!pages_equal(&white, &almost, 0));
     }
 }
