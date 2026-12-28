@@ -3221,6 +3221,10 @@
           {
             "type": "path",
             "named": true
+          },
+          {
+            "type": "quoted_path",
+            "named": true
           }
         ]
       }
@@ -3236,6 +3240,10 @@
         "types": [
           {
             "type": "path",
+            "named": true
+          },
+          {
+            "type": "quoted_path",
             "named": true
           }
         ]
@@ -12826,6 +12834,10 @@
   },
   {
     "type": "placeholder",
+    "named": true
+  },
+  {
+    "type": "quoted_path",
     "named": true
   },
   {

@@ -294,4 +294,66 @@ Hello World!
         assert!(!target.path().join("a b.tex").exists());
         assert!(read(target.path().join("main.tex")).contains_slice(br"\input{a_b}"));
     }
+    /// File names passed to custom commands, with the definitions in another file, an
+    /// uncleaned package and `\graphicspath`.
+    #[test]
+    fn references_through_custom_commands_are_rewritten() {
+        let red = png([200, 30, 30]);
+        let blue = png([30, 30, 200]);
+        let project = write_project(&[
+            (
+                "main.tex",
+                br#"\documentclass{article}
+\usepackage{graphicx}
+\usepackage{figures}
+\input{macros}
+\graphicspath{{\figdir/}{more figs/}}
+\begin{document}
+\fig{my plot}{my plot}
+\wide[1cm]{other plot}
+\packagefig{my figs/my plot}
+\includegraphics*[width=1cm]{my plot}
+\includegraphics[width=1cm]{"other plot.png"}
+\end{document}
+"#,
+            ),
+            (
+                "macros.tex",
+                br"\newcommand{\figdir}{my figs}
+% A comment
+\newcommand{\fig}[2]{\includegraphics[width=1cm]{#1} #2}
+\NewDocumentCommand{\wide}{O{2cm} m}{\includegraphics[width=#1]{#2.png}}
+",
+            ),
+            (
+                "figures.sty",
+                br"\newcommand{\packagefig}[1]{\includegraphics[width=1cm]{#1}}
+",
+            ),
+            ("my figs/my plot.png", &red),
+            ("more figs/other plot.png", &blue),
+        ]);
+
+        let (submission, target, result) =
+            run_cleaner("renames_custom_commands_cleaned", project.path(), config());
+        result.unwrap();
+
+        let main = String::from_utf8(read(target.join("main.tex"))).unwrap();
+        for reference in [
+            r"\graphicspath{{\figdir/}{more_figs/}}",
+            r"\fig{my_plot}{my plot}",
+            r"\wide[1cm]{other_plot}",
+            r"\packagefig{my_figs/my_plot}",
+            r"\includegraphics*[width=1cm]{my_plot}",
+            r#"\includegraphics[width=1cm]{"other_plot.png"}"#,
+        ] {
+            assert!(main.contains(reference), "{reference} not in {main}");
+        }
+        let macros = read(target.join("macros.tex"));
+        assert!(macros.contains_slice(br"\newcommand{\figdir}{my_figs}"));
+        assert!(!macros.contains_slice(b"A comment"));
+
+        assert!(submission.stats().grammar_errors.is_empty());
+        assert!(is_pixel_identical(&submission));
+    }
 }

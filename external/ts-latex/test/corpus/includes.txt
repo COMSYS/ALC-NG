@@ -321,3 +321,42 @@ Package include with empty option value
             (word)))))
     (curly_group_path_list
       (path))))
+
+================================================================================
+Quoted paths
+================================================================================
+
+\includegraphics[width=2cm]{"my plot.png"}
+\includegraphics{"figs/my plot".png}
+\graphicspath{{"my figs/"}{figs/}}
+\bibliography{"my refs",other}
+\addbibresource{"my refs.bib"}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (graphics_include
+    (brack_group_key_value
+      (key_value_pair
+        (text
+          (word))
+        (value
+          (text
+            (word)))))
+    (curly_group_path
+      (quoted_path)))
+  (graphics_include
+    (curly_group_path
+      (quoted_path)))
+  (graphics_path_declaration
+    (curly_group_path
+      (quoted_path))
+    (curly_group_path
+      (path)))
+  (bibtex_include
+    (curly_group_path_list
+      (quoted_path)
+      (path)))
+  (biblatex_include
+    (curly_group_glob_pattern
+      (glob_pattern))))

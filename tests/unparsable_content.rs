@@ -195,4 +195,29 @@ Notes \begin{itemize} }
         assert_eq!(submission.stats().grammar_errors.len(), 1);
         assert!(target.join("main.tex").is_file());
     }
+    /// An error at the start of the file must not be treated like an error that spans the
+    /// whole file: the rest of the file was added twice, once including its comments.
+    #[test]
+    fn error_at_the_start_does_not_duplicate_the_file() {
+        let input = b"\\includegraphics<1>{a.png}\nText after\n% SECRET\nMore text\n";
+        let tree = parse(input).unwrap();
+        assert!(tree.root_node().has_error() && !tree.root_node().is_error());
+
+        let (stripped, stats) = ContentStripper::clean(
+            input,
+            tree.root_node(),
+            "test.tex",
+            Arc::new(CleanerConfig {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(stats.grammar_errors.len(), 1);
+        assert_eq!(
+            String::from_utf8(stripped.unwrap()).unwrap(),
+            "\\includegraphics<1>{a.png}\nText after\nMore text\n"
+        );
+    }
 }

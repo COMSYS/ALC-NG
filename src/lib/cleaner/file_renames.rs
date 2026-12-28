@@ -3,11 +3,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
-use log::{info, warn};
+use log::warn;
 use tree_sitter::Node;
 
-use crate::parsing::parse;
+use crate::cleaner::file_references::{ReferencingFile, rewrite_references};
 
 /// Renames of project files whose path contains spaces.
 ///
@@ -108,122 +107,30 @@ impl FileRenames {
             .unwrap_or_else(|| relative.to_path_buf())
     }
 
-    /// Rewrites a file reference as written in a LaTeX source, e.g. the argument of
-    /// `\input` or `\includegraphics`, if it refers to a renamed file or directory.
+    /// Returns `true` if a file reference refers to a renamed file or directory by a name
+    /// that contains spaces. Unknown parts of the reference (`None`) match anything.
     ///
     /// References may omit the file extension and may be relative to a directory
     /// set elsewhere (e.g. `\graphicspath` or `\import`) or to the including file
     /// (e.g. `../figs/plot` in a subfile), so a reference matches if, without leading
     /// `./` and `../`, it is a trailing part of a renamed path, with or without extension.
-    /// Surrounding whitespace of the reference is preserved.
-    pub fn rewrite_reference(&self, reference: &[u8]) -> Option<Vec<u8>> {
-        let reference = std::str::from_utf8(reference).ok()?;
-        let trimmed = reference.trim();
-
-        let mut normalized = trimmed;
-        while let Some(rest) = normalized
-            .strip_prefix("./")
-            .or_else(|| normalized.strip_prefix("../"))
-        {
-            normalized = rest;
+    pub fn is_referenced_by(&self, reference: &[Option<u8>]) -> bool {
+        let mut pattern = reference;
+        loop {
+            pattern = match pattern {
+                [Some(b'.'), Some(b'/'), rest @ ..] => rest,
+                [Some(b'.'), Some(b'.'), Some(b'/'), rest @ ..] => rest,
+                _ => break,
+            };
         }
-        let normalized = normalized.trim_end_matches('/');
-
-        if !normalized.contains(' ') || !self.references_renamed_path(normalized) {
-            return None;
+        while let [rest @ .., Some(b'/')] = pattern {
+            pattern = rest;
         }
 
-        let start = reference.len() - reference.trim_start().len();
-        let end = start + trimmed.len();
-
-        let mut rewritten = String::with_capacity(reference.len());
-        rewritten.push_str(&reference[..start]);
-        rewritten.push_str(&trimmed.replace(' ', "_"));
-        rewritten.push_str(&reference[end..]);
-
-        Some(rewritten.into_bytes())
-    }
-
-    /// Rewrites all references to renamed files in a LaTeX source and leaves
-    /// everything else untouched. Returns `None` if nothing was rewritten.
-    ///
-    /// This is used for files that are not cleaned (e.g. due to `% !ALC-NG keep-all`),
-    /// as they would otherwise reference files that no longer exist.
-    pub fn rewrite_references(
-        &self,
-        content: &[u8],
-        root: Node,
-        filename: &str,
-    ) -> Option<Vec<u8>> {
-        if self.is_empty() {
-            return None;
+        if !pattern.contains(&Some(b' ')) {
+            return false;
         }
 
-        let mut rewritten = Vec::with_capacity(content.len());
-        let mut last_byte = 0;
-        let mut changed = false;
-        let mut stack = vec![root];
-
-        // Visit nodes in document order
-        while let Some(node) = stack.pop() {
-            // File references, including the (glob) file names of `\addbibresource`
-            if matches!(node.kind(), "path" | "glob_pattern") {
-                let reference = &content[node.byte_range()];
-                if let Some(new_reference) = self.rewrite_reference(reference) {
-                    info!(
-                        "Rewriting reference {:?} to {:?} in uncleaned file {}",
-                        String::from_utf8_lossy(reference),
-                        String::from_utf8_lossy(&new_reference),
-                        filename
-                    );
-                    rewritten.extend_from_slice(&content[last_byte..node.start_byte()]);
-                    rewritten.extend_from_slice(&new_reference);
-                    last_byte = node.end_byte();
-                    changed = true;
-                }
-                continue;
-            }
-
-            let mut cursor = node.walk();
-            let children: Vec<_> = node.children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
-        }
-
-        if !changed {
-            return None;
-        }
-
-        rewritten.extend_from_slice(&content[last_byte..]);
-        Some(rewritten)
-    }
-
-    /// Copies a LaTeX source to `target`, rewriting references to renamed files.
-    pub fn copy_with_rewritten_references(
-        &self,
-        source: &Path,
-        target: &Path,
-        filename: &str,
-    ) -> Result<()> {
-        if !self.is_empty() {
-            let content = std::fs::read(source)
-                .with_context(|| format!("Failed to read {}", source.display()))?;
-            let tree =
-                parse(&content).with_context(|| format!("Failed to parse {}", source.display()))?;
-
-            if let Some(rewritten) = self.rewrite_references(&content, tree.root_node(), filename) {
-                std::fs::write(target, rewritten)
-                    .with_context(|| format!("Failed to write {}", target.display()))?;
-                return Ok(());
-            }
-        }
-
-        std::fs::copy(source, target)
-            .with_context(|| format!("Failed to copy {}", source.display()))?;
-
-        Ok(())
-    }
-
-    fn references_renamed_path(&self, reference: &str) -> bool {
         self.renames.keys().any(|original| {
             // The file itself, the file without extension and all parent directories
             let without_extension = original.with_extension("");
@@ -232,10 +139,62 @@ impl FileRenames {
                 .chain(original.ancestors().skip(1))
                 .filter_map(to_slash_string)
                 .any(|candidate| {
-                    candidate == reference || candidate.ends_with(&format!("/{reference}"))
+                    let candidate = candidate.as_bytes();
+                    std::iter::once(0)
+                        .chain((1..candidate.len()).filter(|&start| candidate[start - 1] == b'/'))
+                        .any(|start| matches(pattern, &candidate[start..]))
                 })
         })
     }
+
+    /// Rewrites all references to renamed files in a single LaTeX source and leaves
+    /// everything else untouched. Returns `None` if nothing was rewritten.
+    ///
+    /// Commands defined in other files are unknown, see [`rewrite_references`] to
+    /// rewrite all files of a submission.
+    pub fn rewrite_references(
+        &self,
+        content: &[u8],
+        root: Node,
+        filename: &str,
+    ) -> Option<Vec<u8>> {
+        let file = ReferencingFile {
+            content,
+            root,
+            filename,
+        };
+        rewrite_references(&[file], self).pop().flatten()
+    }
+}
+
+/// Returns `true` if the pattern matches the whole text. `None` matches any text.
+fn matches(pattern: &[Option<u8>], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // The last `None` and the position in the text up to which it matches
+    let mut backtrack = None;
+
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(Some(byte)) if *byte == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            Some(None) => {
+                backtrack = Some((p, t));
+                p += 1;
+            }
+            _ => {
+                let Some((unknown, matched)) = backtrack else {
+                    return false;
+                };
+                backtrack = Some((unknown, matched + 1));
+                p = unknown + 1;
+                t = matched + 1;
+            }
+        }
+    }
+
+    pattern[p..].iter().all(Option::is_none)
 }
 
 fn contains_space(path: &Path) -> bool {
@@ -268,6 +227,18 @@ fn to_slash_string(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsing::parse;
+
+    /// Rewrites the argument of an `\input`, `None` if it is not rewritten.
+    fn rewrite_reference(renames: &FileRenames, reference: &str) -> Option<String> {
+        let content = format!("\\input{{{reference}}}");
+        let tree = parse(content.as_bytes()).unwrap();
+        let rewritten =
+            renames.rewrite_references(content.as_bytes(), tree.root_node(), "test.tex")?;
+        let rewritten = String::from_utf8(rewritten).unwrap();
+
+        Some(rewritten["\\input{".len()..rewritten.len() - 1].to_string())
+    }
 
     fn renames(paths: &[&str]) -> FileRenames {
         FileRenames::new(paths.iter().map(Path::new))
@@ -300,10 +271,7 @@ mod tests {
     fn rewrites_references() {
         let r = renames(&["main.tex", "figures/my figure.png", "my dir/sec 1.tex"]);
 
-        let rewrite = |s: &str| {
-            r.rewrite_reference(s.as_bytes())
-                .map(|v| String::from_utf8(v).unwrap())
-        };
+        let rewrite = |s: &str| rewrite_reference(&r, s);
 
         assert_eq!(
             rewrite("figures/my figure.png").as_deref(),
@@ -399,10 +367,7 @@ mod tests {
     fn directory_references_match_renamed_files() {
         // `my dir/x.png` keeps its name, as `my_dir/x.png` exists
         let r = renames(&["my dir/x.png", "my dir/y.png", "my_dir/x.png"]);
-        let directory = r
-            .rewrite_reference(b"my dir/")
-            .map(|v| String::from_utf8(v).unwrap())
-            .unwrap_or_else(|| "my dir/".to_string());
+        let directory = rewrite_reference(&r, "my dir/").unwrap_or_else(|| "my dir/".to_string());
 
         for file in ["x.png", "y.png"] {
             assert_eq!(
