@@ -10,10 +10,11 @@
 //! scaled by the same factor, which is only possible for some factors, as pdfTeX reads
 //! the resolution in whole dpi (see [`choose_size`]).
 //!
-//! Besides the size, everything else that affects rendering is kept: the image is not
-//! rotated according to its EXIF orientation (no TeX engine applies it), its ICC profile
+//! Besides the size, everything else that affects rendering is kept: the ICC profile
 //! and PNG color chunks are copied, alpha is resampled premultiplied, and images whose
-//! colors cannot be kept (e.g. CMYK JPEGs) are not resized.
+//! colors cannot be kept (e.g. CMYK JPEGs) are not resized. The stored pixels are
+//! never rotated: no TeX engine applies the EXIF orientation tag, so the tag can
+//! simply be stripped without changing the rendering.
 
 use std::{
     borrow::Cow,
@@ -142,6 +143,8 @@ fn read_jpeg_info(data: &[u8]) -> Result<ImageInfo> {
     // (units, x density, y density) of the JFIF header
     let mut jfif: Option<(u8, u16, u16)> = None;
     let mut exif: Option<Density> = None;
+    let mut exif_before_jfif = false;
+    let mut has_exif = false;
     // (width, height, number of components)
     let mut frame: Option<(u32, u32, u8)> = None;
 
@@ -177,7 +180,9 @@ fn read_jpeg_info(data: &[u8]) -> Result<ImageInfo> {
             0xE0 if jfif.is_none() && segment.len() >= 12 && segment.starts_with(b"JFIF\0") => {
                 jfif = Some((segment[7], be16(&segment[8..]), be16(&segment[10..])));
             }
-            0xE1 if exif.is_none() && segment.starts_with(b"Exif\0\0") => {
+            0xE1 if !has_exif && segment.starts_with(b"Exif\0\0") => {
+                has_exif = true;
+                exif_before_jfif = jfif.is_none();
                 exif = exif_density(&segment[6..]);
             }
             // Start of frame (except DHT, JPG and DAC, which share the range)
@@ -196,10 +201,11 @@ fn read_jpeg_info(data: &[u8]) -> Result<ImageInfo> {
         bail!("JPEG file without frame header");
     };
 
-    // pdfTeX and XeTeX read the JFIF density and only fall back to the EXIF resolution
-    // without JFIF header, LuaTeX prefers the EXIF resolution (both measured). The density
-    // is only known if all engines agree.
-    let pdftex = match jfif {
+    // XeTeX reads the JFIF density and only falls back to the EXIF resolution without JFIF
+    // header. LuaTeX uses whichever comes last, and pdfTeX whichever comes first, even if that
+    // is an EXIF block without resolution (all measured). The density is only known if all
+    // engines agree.
+    let jfif_density = match jfif {
         Some((0, _, _)) => Density::Missing,
         Some((1, x, y)) if x > 0 && y > 0 => Density::Known(x as u32, y as u32),
         // Dots per centimeter, converted to dpi
@@ -211,10 +217,11 @@ fn read_jpeg_info(data: &[u8]) -> Result<ImageInfo> {
         Some(_) => Density::Unknown,
         None => exif.unwrap_or(Density::Missing),
     };
-    let density = match (pdftex, exif) {
+    let density = match (jfif_density, exif) {
+        (Density::Known(..), None) if exif_before_jfif => Density::Unknown,
         (Density::Unknown, _) | (_, Some(Density::Unknown)) => Density::Unknown,
         (Density::Missing, Some(Density::Known(..))) => Density::Unknown,
-        (Density::Known(..), Some(exif)) if exif != pdftex => Density::Unknown,
+        (Density::Known(..), Some(exif)) if exif != jfif_density => Density::Unknown,
         (density, _) => density,
     };
 
@@ -367,7 +374,10 @@ fn measure_placements(
     // Candidates by their size in pixels
     let mut by_size: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for (index, (_, info)) in images.iter().enumerate() {
-        by_size.entry((info.width, info.height)).or_default().push(index);
+        by_size
+            .entry((info.width, info.height))
+            .or_default()
+            .push(index);
     }
 
     // Hashes of the JPEG files and (computed on demand) of the decoded pixels of all files
@@ -508,8 +518,7 @@ pub fn plan(
             density => density,
         };
 
-        let Some((width, height, density)) =
-            choose_size(info.width, info.height, density, scale)
+        let Some((width, height, density)) = choose_size(info.width, info.height, density, scale)
         else {
             debug!(
                 "Not resizing {name} ({}x{}, {:?}, rendered at {rendered_dpi:.0} dpi): \
@@ -594,24 +603,47 @@ pub fn resize(data: &[u8], plan: &ResizePlan) -> Result<Vec<u8>> {
 }
 
 fn resize_png(data: &[u8], plan: &ResizePlan) -> Result<Vec<u8>> {
-    // Color information, which `image` does not keep
-    let source_info = {
-        let reader = png::Decoder::new(Cursor::new(data)).read_info()?;
-        let info = reader.info();
-        (
-            info.gama_chunk,
-            info.chrm_chunk,
-            info.srgb,
-            info.icc_profile.as_ref().map(|icc| icc.to_vec()),
-        )
-    };
-
+    let source = read_png_source(data)?;
     let image = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
     let image = resample(&image, plan.width, plan.height);
 
-    let be16 = |samples: &[u16]| -> Vec<u8> {
-        samples.iter().flat_map(|s| s.to_be_bytes()).collect()
-    };
+    encode_png(
+        image,
+        png::PixelDimensions {
+            xppu: dpi_to_ppm(plan.density.0),
+            yppu: dpi_to_ppm(plan.density.1),
+            unit: png::Unit::Meter,
+        },
+        &source,
+    )
+}
+
+/// The PNG color information that `image` does not keep when decoding.
+struct PngSourceInfo {
+    gamma: Option<png::ScaledFloat>,
+    chromaticities: Option<png::SourceChromaticities>,
+    srgb: Option<png::SrgbRenderingIntent>,
+    icc_profile: Option<Vec<u8>>,
+}
+
+fn read_png_source(data: &[u8]) -> Result<PngSourceInfo> {
+    let reader = png::Decoder::new(Cursor::new(data)).read_info()?;
+    let info = reader.info();
+    Ok(PngSourceInfo {
+        gamma: info.gama_chunk,
+        chromaticities: info.chrm_chunk,
+        srgb: info.srgb,
+        icc_profile: info.icc_profile.as_ref().map(|icc| icc.to_vec()),
+    })
+}
+
+fn encode_png(
+    image: DynamicImage,
+    pixel_dims: png::PixelDimensions,
+    source: &PngSourceInfo,
+) -> Result<Vec<u8>> {
+    let be16 =
+        |samples: &[u16]| -> Vec<u8> { samples.iter().flat_map(|s| s.to_be_bytes()).collect() };
     use png::{BitDepth::*, ColorType::*};
     let (color_type, bit_depth, samples) = match &image {
         DynamicImage::ImageLuma8(i) => (Grayscale, Eight, i.as_raw().clone()),
@@ -625,19 +657,14 @@ fn resize_png(data: &[u8], plan: &ResizePlan) -> Result<Vec<u8>> {
         other => (Rgba, Eight, other.to_rgba8().into_raw()),
     };
 
-    let mut info = png::Info::with_size(plan.width, plan.height);
+    let mut info = png::Info::with_size(image.width(), image.height());
     info.color_type = color_type;
     info.bit_depth = bit_depth;
-    info.pixel_dims = Some(png::PixelDimensions {
-        xppu: dpi_to_ppm(plan.density.0),
-        yppu: dpi_to_ppm(plan.density.1),
-        unit: png::Unit::Meter,
-    });
-    let (gamma, chromaticities, srgb, icc_profile) = source_info;
-    info.source_gamma = gamma;
-    info.source_chromaticities = chromaticities;
-    info.srgb = srgb;
-    info.icc_profile = icc_profile.map(Cow::Owned);
+    info.pixel_dims = Some(pixel_dims);
+    info.source_gamma = source.gamma;
+    info.source_chromaticities = source.chromaticities;
+    info.srgb = source.srgb;
+    info.icc_profile = source.icc_profile.clone().map(Cow::Owned);
 
     let mut output = Vec::new();
     let mut encoder = png::Encoder::with_info(&mut output, info)?;
@@ -652,7 +679,6 @@ fn resize_png(data: &[u8], plan: &ResizePlan) -> Result<Vec<u8>> {
 fn resize_jpeg(data: &[u8], plan: &ResizePlan) -> Result<Vec<u8>> {
     let mut decoder = JpegDecoder::new(Cursor::new(data))?;
     let icc_profile = decoder.icc_profile()?;
-    // The EXIF orientation is deliberately not applied, as no TeX engine applies it.
     let image = DynamicImage::from_decoder(decoder)?;
     let image = resample(&image, plan.width, plan.height);
 
@@ -694,10 +720,7 @@ mod tests {
             None
         );
         // Unknown resolution
-        assert_eq!(
-            choose_size(3840, 2160, Density::Unknown, 0.2),
-            None
-        );
+        assert_eq!(choose_size(3840, 2160, Density::Unknown, 0.2), None);
     }
 
     #[test]
@@ -732,7 +755,9 @@ mod tests {
         if let Some(density) = density {
             encoder.set_pixel_density(density);
         }
-        image::RgbImage::new(30, 20).write_with_encoder(encoder).unwrap();
+        image::RgbImage::new(30, 20)
+            .write_with_encoder(encoder)
+            .unwrap();
         output
     }
 
@@ -804,6 +829,20 @@ mod tests {
         let info = read_image_info(&data, ImageFormat::Jpeg).unwrap();
         assert_eq!(info.density, Density::Unknown);
 
+        // EXIF without resolution: pdfTeX ignores the JFIF density if the block comes first
+        let no_resolution = b"\xFF\xE1\0\x16Exif\0\0MM\0\x2a\0\0\0\x08\0\0\0\0\0\0";
+        let insert = |jpeg: &[u8], pos: usize| [&jpeg[..pos], no_resolution, &jpeg[pos..]].concat();
+        let source = jpeg(Some(inches(240)));
+        let jfif_end = 4 + u16::from_be_bytes([source[4], source[5]]) as usize;
+        for (data, density) in [
+            (insert(&source, 2), Density::Unknown),
+            (insert(&source, jfif_end), Density::Known(240, 240)),
+            (insert(&jpeg(None), 2), Density::Missing),
+        ] {
+            let info = read_image_info(&data, ImageFormat::Jpeg).unwrap();
+            assert_eq!(info.density, density);
+        }
+
         // Fractional EXIF resolution
         let data = with_exif(&jpeg(Some(inches(72))), (145, 2), (145, 2), 2);
         let info = read_image_info(&data, ImageFormat::Jpeg).unwrap();
@@ -833,7 +872,10 @@ mod tests {
         let info = read_image_info(&png(Some(3900)), ImageFormat::Png).unwrap();
         assert_eq!(info.density, Density::Known(99, 99));
         let info = read_image_info(&png(None), ImageFormat::Png).unwrap();
-        assert_eq!((info.width, info.height, info.density), (4, 2, Density::Missing));
+        assert_eq!(
+            (info.width, info.height, info.density),
+            (4, 2, Density::Missing)
+        );
 
         for dpi in [18, 80, 99, 100, 150, 300, 1200] {
             assert_eq!(ppm_to_dpi(dpi_to_ppm(dpi)), dpi);
@@ -863,7 +905,9 @@ mod tests {
         };
         let resized = resize(&source, &plan).unwrap();
 
-        let reader = png::Decoder::new(Cursor::new(&resized)).read_info().unwrap();
+        let reader = png::Decoder::new(Cursor::new(&resized))
+            .read_info()
+            .unwrap();
         let info = reader.info();
         assert_eq!((info.width, info.height), (20, 10));
         assert_eq!(info.color_type, png::ColorType::GrayscaleAlpha);

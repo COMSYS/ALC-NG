@@ -61,6 +61,10 @@ jobs:
         with:
           prefix-key: "v2026.03-rust"
 
+      # The --strip-exif tests invoke exiftool
+      - name: Install exiftool
+        run: sudo apt-get update && sudo apt-get install -y libimage-exiftool-perl
+
       # Run tests
       - name: Run tests
         run: cargo test

@@ -68,9 +68,10 @@ Rotated: \includegraphics[width=2cm,angle=30]{img.png}\par
 \end{document}
 ";
 
-    /// Resizing an image that is included with a fixed width only changes its pixels.
+    /// Resizing an image that is included with a fixed width only changes its
+    /// pixels, but not their block averages, so the masked comparison passes.
     #[test]
-    fn resized_image_with_fixed_width_is_ignored() {
+    fn resized_image_with_fixed_width_is_within_tolerance() {
         let (unmasked, masked) = differing_pages(
             &[("main.tex", FIXED_WIDTH), ("img.png", &gradient_png(1))],
             &[("main.tex", FIXED_WIDTH), ("img.png", &gradient_png(2))],
@@ -82,7 +83,7 @@ Rotated: \includegraphics[width=2cm,angle=30]{img.png}\par
 
     /// Images in included PDF figures are drawn inside form XObjects.
     #[test]
-    fn resized_image_inside_included_pdf_is_ignored() {
+    fn resized_image_inside_included_pdf_is_within_tolerance() {
         let fig: &[u8] = br"\documentclass{standalone}
 \usepackage{graphicx}
 \begin{document}
@@ -147,6 +148,39 @@ Text after.
                 ("main.tex", changed.as_bytes()),
                 ("img.png", &gradient_png(1)),
             ],
+        );
+
+        assert_eq!(masked, 1);
+    }
+
+    /// A 120x80 PNG with a red and a green half, split vertically or horizontally.
+    fn halves_png(horizontal: bool) -> Vec<u8> {
+        let image = RgbImage::from_fn(120, 80, |x, y| {
+            let red = if horizontal { y < 40 } else { x < 60 };
+            image::Rgb(if red { [255, 0, 0] } else { [0, 255, 0] })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    /// Rearranging an image's content (as rotating it does) changes
+    /// the block averages, so the masked comparison detects it even with a fixed
+    /// bounding box.
+    #[test]
+    fn rearranged_image_content_is_detected() {
+        let main: &[u8] = br"\documentclass{article}
+\usepackage{graphicx}
+\begin{document}
+Text before.\par
+\includegraphics[width=5cm,height=3cm]{img.png}\par
+Text after.
+\end{document}
+";
+
+        let (_, masked) = differing_pages(
+            &[("main.tex", main), ("img.png", &halves_png(false))],
+            &[("main.tex", main), ("img.png", &halves_png(true))],
         );
 
         assert_eq!(masked, 1);

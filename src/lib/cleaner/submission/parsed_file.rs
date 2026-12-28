@@ -272,8 +272,10 @@ impl ImageFile {
                     original.len() / 1024,
                     resized.len() / 1024,
                 );
-                std::fs::write(target.as_ref(), resized)
-                    .context(anyhow!("Failed to write file {}", target.as_ref().display()))
+                std::fs::write(target.as_ref(), resized).context(anyhow!(
+                    "Failed to write file {}",
+                    target.as_ref().display()
+                ))
             }
             Ok(_) => {
                 debug!("Not resizing {name}: the resized file would not be smaller");

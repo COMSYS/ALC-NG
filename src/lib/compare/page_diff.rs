@@ -1,9 +1,4 @@
-use std::borrow::Cow;
-
-use image::{DynamicImage, Rgba, RgbaImage};
-
-/// Color used to paint over excluded regions before comparing pages.
-const EXCLUDED_FILL_COLOR: Rgba<u8> = Rgba([255, 0, 255, 255]);
+use image::{DynamicImage, RgbaImage};
 
 /// Color used to highlight excluded regions in visualizations.
 const EXCLUDED_OVERLAY_COLOR: [u8; 3] = [0, 102, 255];
@@ -39,39 +34,119 @@ impl PixelRect {
     }
 }
 
-/// A rendered PDF page together with the regions excluded from the comparison.
+/// A rendered PDF page together with the regions compared with a looser tolerance.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
     /// The unmodified rendering of the page.
     pub image: DynamicImage,
-    /// Regions (e.g. raster images) whose content is not compared.
+    /// Regions (e.g. raster images) whose content is compared by block averages
+    /// instead of per pixel, since resizing or re-encoding an image changes its
+    /// pixels while preserving their local average.
     pub excluded: Vec<PixelRect>,
 }
 
-impl RenderedPage {
-    /// Returns the rendering with all excluded regions painted over with a solid color.
-    /// Comparing these images ignores the content of excluded regions, but not their
-    /// position and size.
-    pub fn masked(&self) -> RgbaImage {
-        let mut image = self.image.to_rgba8();
-        for rect in &self.excluded {
-            for y in rect.top..rect.bottom.min(image.height()) {
-                for x in rect.left..rect.right.min(image.width()) {
-                    image.put_pixel(x, y, EXCLUDED_FILL_COLOR);
+/// Side length of the square blocks that excluded regions are compared in.
+const MASKED_BLOCK_SIZE: u32 = 8;
+
+/// Marks every pixel covered by an excluded region of any of `pages`.
+pub(crate) fn excluded_mask(width: u32, height: u32, pages: &[&RenderedPage]) -> Vec<bool> {
+    let mut mask = vec![false; width as usize * height as usize];
+    for rect in pages.iter().flat_map(|p| &p.excluded) {
+        for y in rect.top..rect.bottom.min(height) {
+            for x in rect.left..rect.right.min(width) {
+                mask[y as usize * width as usize + x as usize] = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Returns, for every pixel of `left` and `right`, whether it differs beyond
+/// `tolerance`. Pixels outside excluded regions are compared per channel, as
+/// before. Blocks fully inside an excluded region are compared by their mean
+/// channel values instead, so resampling that preserves local averages passes
+/// while a change of the content's arrangement (e.g. a baked rotation) does
+/// not. Excluded pixels in blocks that only partly lie inside a region are not
+/// compared, since they are anti-aliased edges whose sampling depends on the
+/// source resolution.
+///
+/// Two consequences of this:
+/// - The position and size of a region are not compared themselves. A moved image is
+///   only detected by its content, so moving one that looks like the page background
+///   (e.g. a white image) is not reported.
+/// - Images resized to a low resolution can be reported as different: once a source
+///   pixel is not much smaller than a block, sharp details such as thin lines change
+///   the block averages.
+///
+/// Both images must have the same dimensions.
+pub(crate) fn differing_pixels(
+    left: &RgbaImage,
+    right: &RgbaImage,
+    excluded: &[bool],
+    tolerance: u8,
+) -> Vec<bool> {
+    let (width, height) = left.dimensions();
+    debug_assert_eq!(left.dimensions(), right.dimensions());
+    debug_assert_eq!(excluded.len(), width as usize * height as usize);
+
+    let mut differs = vec![false; width as usize * height as usize];
+    let (left_raw, right_raw) = (left.as_raw(), right.as_raw());
+    let (left_stride, right_stride) = (width as usize * 4, width as usize * 4);
+
+    for block_top in (0..height).step_by(MASKED_BLOCK_SIZE as usize) {
+        for block_left in (0..width).step_by(MASKED_BLOCK_SIZE as usize) {
+            let block_right = (block_left + MASKED_BLOCK_SIZE).min(width);
+            let block_bottom = (block_top + MASKED_BLOCK_SIZE).min(height);
+
+            let fully_excluded = (block_top..block_bottom).all(|y| {
+                (block_left..block_right)
+                    .all(|x| excluded[y as usize * width as usize + x as usize])
+            });
+
+            if fully_excluded {
+                let mut left_sums = [0u32; 4];
+                let mut right_sums = [0u32; 4];
+                for y in block_top..block_bottom {
+                    for x in block_left..block_right {
+                        let l = &left_raw[y as usize * left_stride + x as usize * 4..][..4];
+                        let r = &right_raw[y as usize * right_stride + x as usize * 4..][..4];
+                        for (sum, value) in left_sums.iter_mut().zip(l) {
+                            *sum += u32::from(*value);
+                        }
+                        for (sum, value) in right_sums.iter_mut().zip(r) {
+                            *sum += u32::from(*value);
+                        }
+                    }
+                }
+                let count = f64::from((block_right - block_left) * (block_bottom - block_top));
+                if left_sums.iter().zip(right_sums.iter()).any(|(l, r)| {
+                    f64::from((*l as i32 - *r as i32).unsigned_abs()) / count > f64::from(tolerance)
+                }) {
+                    for y in block_top..block_bottom {
+                        for x in block_left..block_right {
+                            differs[y as usize * width as usize + x as usize] = true;
+                        }
+                    }
+                }
+            } else {
+                for y in block_top..block_bottom {
+                    for x in block_left..block_right {
+                        let index = y as usize * width as usize + x as usize;
+                        if excluded[index] {
+                            continue;
+                        }
+                        let l = &left_raw[y as usize * left_stride + x as usize * 4..][..4];
+                        let r = &right_raw[y as usize * right_stride + x as usize * 4..][..4];
+                        if l.iter().zip(r).any(|(l, r)| l.abs_diff(*r) > tolerance) {
+                            differs[index] = true;
+                        }
+                    }
                 }
             }
         }
-        image
     }
 
-    /// Like [`Self::masked`], but borrows the rendering instead of copying it if there
-    /// is nothing to paint over.
-    pub(crate) fn masked_view(&self) -> Cow<'_, RgbaImage> {
-        match self.image.as_rgba8() {
-            Some(image) if self.excluded.is_empty() => Cow::Borrowed(image),
-            _ => Cow::Owned(self.masked()),
-        }
-    }
+    differs
 }
 
 const FLAG_EXCLUDED: u8 = 1;
@@ -84,15 +159,12 @@ fn region_flags(width: u32, height: u32, pages: &[&RenderedPage]) -> Vec<u8> {
     for rect in pages.iter().flat_map(|p| &p.excluded) {
         for y in rect.top..rect.bottom.min(height) {
             for x in rect.left..rect.right.min(width) {
-                flags[y as usize * width as usize + x as usize] |= if rect.on_border(
-                    x,
-                    y,
-                    EXCLUDED_OUTLINE_WIDTH,
-                ) {
-                    FLAG_EXCLUDED | FLAG_BORDER
-                } else {
-                    FLAG_EXCLUDED
-                };
+                flags[y as usize * width as usize + x as usize] |=
+                    if rect.on_border(x, y, EXCLUDED_OUTLINE_WIDTH) {
+                        FLAG_EXCLUDED | FLAG_BORDER
+                    } else {
+                        FLAG_EXCLUDED
+                    };
             }
         }
     }
@@ -105,7 +177,8 @@ fn region_flags(width: u32, height: u32, pages: &[&RenderedPage]) -> Vec<u8> {
 pub struct PageDiff {
     pub left: Option<RenderedPage>,
     pub right: Option<RenderedPage>,
-    /// Maximum per-channel difference that was tolerated in the comparison.
+    /// Maximum per-channel difference that was tolerated in the comparison:
+    /// per pixel outside excluded regions, as block averages inside them.
     pub tolerance: u8,
     /// `true` if the pages exist on both sides and do not differ beyond `tolerance`,
     /// i.e. the comparison found no problem with this page.
@@ -141,38 +214,55 @@ impl PageDiff {
             (None, None) => return DynamicImage::new_rgb8(0, 0),
         };
 
-        let (left_masked, right_masked) = (left.masked_view(), right.masked_view());
-        let right_image = right.image.to_rgb8();
+        let left_image = left.image.to_rgba8();
+        let right_image = right.image.to_rgba8();
 
-        let width = left_masked.width().max(right_masked.width());
-        let height = left_masked.height().max(right_masked.height());
+        let width = left_image.width().max(right_image.width());
+        let height = left_image.height().max(right_image.height());
+        let mask = excluded_mask(width, height, &[left, right]);
 
-        let (left_raw, right_raw) = (left_masked.as_raw(), right_masked.as_raw());
-        let (left_stride, right_stride) = (
-            left_masked.width() as usize * 4,
-            right_masked.width() as usize * 4,
-        );
-        let right_rgb = right_image.as_raw();
-        let right_rgb_stride = right_image.width() as usize * 3;
+        let differs = if left_image.dimensions() == right_image.dimensions() {
+            differing_pixels(&left_image, &right_image, &mask, self.tolerance)
+        } else {
+            // Pages of different sizes cannot be compared by blocks; fall back to
+            // a per-pixel comparison over the overlapping area.
+            let mut differs = vec![false; width as usize * height as usize];
+            let (left_raw, right_raw) = (left_image.as_raw(), right_image.as_raw());
+            for y in 0..height {
+                for x in 0..width {
+                    let index = y as usize * width as usize + x as usize;
+                    let in_left = x < left_image.width() && y < left_image.height();
+                    let in_right = x < right_image.width() && y < right_image.height();
+                    if !in_left || !in_right {
+                        differs[index] = true;
+                    } else if !mask[index] {
+                        let l = &left_raw
+                            [y as usize * left_image.width() as usize * 4 + x as usize * 4..][..4];
+                        let r = &right_raw
+                            [y as usize * right_image.width() as usize * 4 + x as usize * 4..][..4];
+                        differs[index] = l
+                            .iter()
+                            .zip(r)
+                            .any(|(l, r)| l.abs_diff(*r) > self.tolerance);
+                    }
+                }
+            }
+            differs
+        };
+
+        let right_rgb = right.image.to_rgb8();
+        let (right_raw, right_rgb_stride) = (right_rgb.as_raw(), right_rgb.width() as usize * 3);
 
         compose(width, height, &[left, right], changed_color, |x, y| {
-            let (x, y) = (x as usize, y as usize);
-            let in_bounds = |i: &RgbaImage| x < i.width() as usize && y < i.height() as usize;
-
-            if !in_bounds(&left_masked) || !in_bounds(&right_masked) {
+            if x >= right_rgb.width() || y >= right_rgb.height() {
                 return ([0; 3], true);
             }
-
-            let l = &left_raw[y * left_stride + x * 4..][..4];
-            let r = &right_raw[y * right_stride + x * 4..][..4];
-            let differs = l
-                .iter()
-                .zip(r)
-                .any(|(l, r)| l.abs_diff(*r) > self.tolerance);
-
             // Show the original (unmasked) content of the cleaned version.
-            let base = &right_rgb[y * right_rgb_stride + x * 3..][..3];
-            ([base[0], base[1], base[2]], differs)
+            let base = &right_raw[y as usize * right_rgb_stride + x as usize * 3..][..3];
+            (
+                [base[0], base[1], base[2]],
+                differs[y as usize * width as usize + x as usize],
+            )
         })
     }
 }
@@ -239,12 +329,87 @@ mod tests {
         bottom: 15,
     };
 
-    #[test]
-    fn masked_paints_excluded_regions() {
-        let masked = page([255, 255, 255], vec![RECT]).masked();
+    fn rgba_image<F: Fn(u32, u32) -> [u8; 4]>(width: u32, height: u32, pixel: F) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)))
+    }
 
-        assert_eq!(*masked.get_pixel(10, 10), EXCLUDED_FILL_COLOR);
-        assert_eq!(*masked.get_pixel(2, 2), Rgba([255, 255, 255, 255]));
+    #[test]
+    fn differing_pixels_compares_fully_masked_blocks_by_average() {
+        let white = rgba_image(8, 8, |_, _| [255, 255, 255, 255]);
+        let one_black = rgba_image(8, 8, |x, y| {
+            if (x, y) == (0, 0) {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        });
+        let half_black = rgba_image(8, 8, |x, _| {
+            if x < 4 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        });
+        let mask = vec![true; 64];
+
+        // A single resampled pixel does not move the block average beyond the tolerance.
+        assert!(
+            !differing_pixels(&white, &one_black, &mask, 32)
+                .iter()
+                .any(|d| *d)
+        );
+        // Swapping half of a block's pixels does.
+        assert!(
+            differing_pixels(&white, &half_black, &mask, 32)
+                .iter()
+                .all(|d| *d)
+        );
+    }
+
+    #[test]
+    fn differing_pixels_ignores_masked_pixels_in_partly_masked_blocks() {
+        let left = rgba_image(16, 8, |_, _| [255, 255, 255, 255]);
+        let right = rgba_image(16, 8, |x, y| {
+            if (x, y) == (4, 0) {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        });
+        // The region covers the middle of the page, so no block lies fully inside it.
+        let mask = excluded_mask(
+            16,
+            8,
+            &[&RenderedPage {
+                image: DynamicImage::ImageRgba8(left.clone()),
+                excluded: vec![PixelRect {
+                    left: 4,
+                    top: 0,
+                    right: 12,
+                    bottom: 8,
+                }],
+            }],
+        );
+
+        assert!(
+            !differing_pixels(&left, &right, &mask, 32)
+                .iter()
+                .any(|d| *d)
+        );
+    }
+
+    #[test]
+    fn differing_pixels_respects_tolerance_outside_masked_regions() {
+        let left = rgba_image(8, 8, |_, _| [100, 100, 100, 255]);
+        let right = rgba_image(8, 8, |_, _| [110, 100, 100, 255]);
+        let mask = vec![false; 64];
+
+        assert!(
+            !differing_pixels(&left, &right, &mask, 16)
+                .iter()
+                .any(|d| *d)
+        );
+        assert!(differing_pixels(&left, &right, &mask, 8).iter().all(|d| *d));
     }
 
     #[test]
@@ -268,24 +433,53 @@ mod tests {
     }
 
     #[test]
-    fn visualize_marks_moved_excluded_regions_as_changed() {
-        let moved = PixelRect {
+    fn visualize_marks_excluded_block_with_changed_average_as_changed() {
+        let whole = PixelRect {
             left: 0,
-            right: 10,
-            ..RECT
+            top: 0,
+            right: 20,
+            bottom: 20,
         };
         let diff = PageDiff {
-            left: Some(page([255, 255, 255], vec![RECT])),
-            right: Some(page([255, 255, 255], vec![moved])),
-            tolerance: 0,
+            left: Some(page([255, 255, 255], vec![whole])),
+            right: Some(page([0, 0, 0], vec![whole])),
+            tolerance: 32,
             identical: false,
         };
         let image = diff.visualize([255, 0, 0]).to_rgb8();
 
-        // Only covered on the left (and not on an outline)
-        assert_eq!(image.get_pixel(11, 10).0, [255, 0, 0]);
-        // Covered on both sides
-        assert_ne!(image.get_pixel(7, 10).0, [255, 0, 0]);
+        // Inside a block whose average changed beyond the tolerance
+        assert_eq!(image.get_pixel(10, 10).0, [255, 0, 0]);
+    }
+
+    #[test]
+    fn visualize_keeps_excluded_block_within_tolerance_unmarked() {
+        let whole = PixelRect {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 20,
+        };
+        let right = RenderedPage {
+            image: DynamicImage::ImageRgba8(rgba_image(20, 20, |x, y| {
+                if (x, y) == (0, 0) {
+                    [0, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                }
+            })),
+            excluded: vec![whole],
+        };
+        let diff = PageDiff {
+            left: Some(page([255, 255, 255], vec![whole])),
+            right: Some(right),
+            tolerance: 32,
+            identical: true,
+        };
+        let image = diff.visualize([255, 0, 0]).to_rgb8();
+
+        // Tinted, but not marked as differing: one pixel does not move the average.
+        assert_eq!(image.get_pixel(10, 10).0, [178, 209, 255]);
     }
 
     #[test]

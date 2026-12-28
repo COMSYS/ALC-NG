@@ -1330,10 +1330,11 @@ impl Submission {
                     return Ok((f.relative().display().to_string(), None));
                 }
 
-                // Stripping metadata or resizing changes the pixels of images, so only
-                // their position and size can be compared.
-                let mask_images =
-                    self.cleaner_config.strip_exif || self.cleaner_config.resize_images;
+                // Resizing changes the pixels of images, so their content is
+                // compared by block averages instead of per pixel. Stripping
+                // metadata preserves the rendering, so it does not enable
+                // masking: pages are compared exactly.
+                let mask_images = self.cleaner_config.resize_images;
                 let r = if keep_identical {
                     PixelPerfect::diff_all_pages(&original, &new_version, mask_images)?
                 } else {

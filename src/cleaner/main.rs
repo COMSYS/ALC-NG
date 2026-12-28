@@ -47,7 +47,8 @@ pub struct Config {
     /// Additional parameters to pass to exiftool.
     #[arg(long)]
     pub exiftool_args: Vec<String>,
-    /// Strip exif data using exiftool.
+    /// Strip metadata from images using exiftool. The metadata of PDF files is only hidden
+    /// and can be recovered.
     #[arg(long, default_value_t = false)]
     pub strip_exif: bool,
     /// Preserve .bib files
@@ -377,7 +378,7 @@ fn main() -> anyhow::Result<(), anyhow::Error> {
                 let excluded = match diff.excluded_count() {
                     0 => String::new(),
                     n => format!(
-                        " ({n} image region(s) excluded from the comparison, outlined in blue)"
+                        " ({n} image region(s) compared by block averages, outlined in blue)"
                     ),
                 };
                 info!(
